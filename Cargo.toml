@@ -9,6 +9,15 @@ repository = "https://github.com/ethereum/eth-xmss-vrf"
 readme = "README.md"
 keywords = ["cryptography", "ethereum", "xmss", "vrf", "post-quantum"]
 categories = ["cryptography", "no-std"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/benches/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 
 [lib]
 name = "eth_xmss_vrf"
