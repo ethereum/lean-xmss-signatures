@@ -88,7 +88,7 @@ pub fn verify(public_key: &PublicKey, slot: u64, proof: &Proof) -> Result<Output
 /// the proof of the Linux verifier assumes besides their being unchanged:
 /// - does not wrap around the end of the address space;
 /// - does not overlap `[entry_rsp - 912, entry_rsp + 8)` on x86-64 (the stack frame below
-///   `entry_rsp` plus the 8-byte return-address slot) or `[entry_sp - 816, entry_sp)` on AArch64.
+///   `entry_rsp` plus the 8-byte return-address slot) or `[entry_sp - 816, entry_sp)` on `AArch64`.
 #[must_use]
 pub unsafe fn verify_raw(
     pk: *const u8,
