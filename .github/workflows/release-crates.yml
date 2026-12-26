@@ -1,0 +1,55 @@
+name: Release Rust (crates.io)
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      ref:
+        description: Git tag or ref to build and publish
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git tag or ref to build and publish (defaults to current branch/tag)
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: Verify and run cargo publish --dry-run without uploading to crates.io
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Verify and publish to crates.io
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/eth-xmss-vrf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test (no_std)
+        run: cargo test --no-default-features
+
+      - name: Test (std + cli)
+        run: cargo test --release
+
+      - name: Verify package (dry-run)
+        run: cargo publish --dry-run --locked
+
+      - name: Publish to crates.io
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
