@@ -47,3 +47,11 @@ jobs:
           git push origin "HEAD:$PR_BRANCH"
         env:
           PR_BRANCH: ${{ needs.release-please.outputs.pr_branch }}
+
+  release-crates:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    uses: ./.github/workflows/release-crates.yml
+    with:
+      ref: ${{ needs.release-please.outputs.tag_name }}
+    secrets: inherit
