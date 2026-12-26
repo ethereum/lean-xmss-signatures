@@ -1,9 +1,12 @@
 /*
  * Internal ABI between managed-language wrappers and the Rust `eth-xmss-vrf` implementation.
  *
- * It is not a supported public C API. Every non-empty input range must point to readable
- * memory. Every output pointer must be writable and aligned for its type.
- * Handles are opaque and must be destroyed exactly once with their matching destroy function.
+ * It is not a supported public C API. Every non-empty input range must point to readable,
+ * immutable memory contained within a single live allocation for the duration of the call (no
+ * other thread may mutate it concurrently). Every output pointer must be writable, aligned for
+ * its type, and non-aliasing with input buffers. Handles are opaque, must not be destroyed
+ * concurrently with any in-flight call using them, and must be destroyed exactly once with their
+ * matching destroy function.
  * Buffers returned through exv_buffer must be released with exv_buffer_free exactly once, which
  * zeroes them first, best effort: a secret key's bytes are its seed.
  *
@@ -62,7 +65,9 @@ int32_t exv_xmss_secret_key_from_cache_bytes(const uint8_t *seed, size_t seed_le
 int32_t exv_xmss_secret_key_public_key(const exv_xmss_secret_key *key, exv_buffer *out);
 /* Inclusive leaf index range [first, last]: 0 to 2^log_lifetime - 1. */
 int32_t exv_xmss_secret_key_leaf_indices(const exv_xmss_secret_key *key, uint32_t *first, uint32_t *last);
-/* 2264-byte signature starting with leaf_index. Fails if leaf_index is outside the range. */
+/* 2264-byte signature starting with leaf_index. Fails if leaf_index is outside the range.
+ * Caller-managed state: NEVER sign two different messages at the same leaf_index (caches do not
+ * store signing history). */
 int32_t exv_xmss_secret_key_sign(const exv_xmss_secret_key *key, const uint8_t *message, size_t message_len, uint32_t leaf_index, exv_buffer *out);
 void exv_xmss_secret_key_destroy(exv_xmss_secret_key *key);
 

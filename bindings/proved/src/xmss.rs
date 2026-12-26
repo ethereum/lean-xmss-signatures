@@ -110,7 +110,8 @@ pub fn verify(public_key: &PublicKey, message: &Message, signature: &Signature) 
 /// pointer on x86-64 (`3456` bytes on `AArch64`; `xmssStackSize`), and each of the three
 /// buffers, as the proof of the Linux verifier assumes besides their being unchanged:
 /// - does not wrap around the end of the address space;
-/// - does not overlap that stack region below the entry stack pointer.
+/// - does not overlap the excluded stack region: `[entry_rsp - 3584, entry_rsp + 8)` on x86-64
+///   (including the 8-byte return-address slot) or `[entry_sp - 3456, entry_sp)` on `AArch64`.
 #[must_use]
 pub unsafe fn verify_raw(
     pk: *const u8,

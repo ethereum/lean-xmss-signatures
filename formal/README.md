@@ -86,9 +86,10 @@ other dependencies):
 
 ## Trusted Computing Base (TCB)
 
-To trust the end-to-end guarantee from the mathematical specs down to the linked ELF binaries, an
-auditor only needs to inspect the following components (everything under `EthXmss/Proofs/` and
-`EthVRF/Proofs/` is untrusted and machine-checked by Lean's kernel):
+To trust the **mathematical theorems** checked by Lean's kernel, an auditor only needs to inspect
+items 1–6 below (all proof terms under `EthXmss/Proofs/` and `EthVRF/Proofs/` are untrusted and
+machine-checked by Lean's kernel). To additionally bind a concrete shipped binary on disk to those
+conditional theorems, the **executable artifact-validation pipeline** (item 7) is also trusted:
 
 1. **Normative specifications** — [`ethereum/lean-xmss-specs`](https://github.com/ethereum/lean-xmss-specs)
    (`v0.2`, `leanXMSS.Spec.scheme`) for leanXMSS, and [`EthVRF/Spec/`](EthVRF/Spec/)
@@ -116,6 +117,12 @@ auditor only needs to inspect the following components (everything under `EthXms
 6. **Lean 4 kernel & `lake comparator`** — Lean 4's kernel (standard axioms
    `[propext, Quot.sound, Classical.choice]` only) and `lake comparator` (sandboxed statement and
    axiom verification).
+7. **Executable artifact-validation pipeline** — the driver scripts and CLIs that select files on
+   disk, invoke the pure Lean validators (`verifyX64Elf` / `verifyArmElf` in strict mode,
+   `allowAdrpRelax = false`), and check ingest/reproducibility: [`scripts/check.sh`](scripts/check.sh),
+   [`scripts/faithful.sh`](scripts/faithful.sh) + [`scripts/compare.py`](scripts/compare.py),
+   [`scripts/gen-asm.sh`](scripts/gen-asm.sh), and the linked-ELF CLI wrappers in
+   `EthXmss/Proofs/Cli/`, `EthVRF/Proofs/Cli/`, and `EthXmss/Proofs/Elf/Binary/`.
 
 ## How the Pinned Assembly Is Checked
 
@@ -127,7 +134,10 @@ auditor only needs to inspect the following components (everything under `EthXms
    Kraken re-prints the ingested Lean programs (`print-rustc-code-{x64,arm}` and
    `print-vrf-code-{x64,arm}`), assembles both the re-printed assembly and
    `verified_asm/{xmss-verify,vrf-verify}-{x86_64,aarch64}.s` with `clang`, and
-   checks byte-for-byte and relocation equality via `compare.py`.
+   checks relocation and code equivalence via [`scripts/compare.py`](scripts/compare.py)
+   (exact byte-for-byte on x86-64; on AArch64, normalizes the redundant `S` encoding bit in
+   register-offset `LDRB`/`STRB`/`LDRSB` shift-0 forms, and skips unreachable `core` panic-stub
+   suffixes listed in `PANIC_SUFFIXES` that ingestion replaces with traps).
 3. **Known-answer tests** (`check-xmss-bytes-kat` & `check-vrf-kat`): cross-checks `LeanXmss.verify`
    and `LeanVrf.{publicKeyBytes, proveBytes, verifyBytes}` against
    [`tests/lean_xmss/`](../tests/lean_xmss/) (23 vectors) and

@@ -164,14 +164,9 @@ fn parse_vrf_keygen_args(mut args: impl Iterator<Item = String>) -> Result<VrfKe
     })
 }
 
-fn write_file(path: &Path, data: &[u8], secret: bool, force: bool) -> Result<(), String> {
+fn write_new_file(path: &Path, data: &[u8], secret: bool) -> Result<(), String> {
     let mut opts = OpenOptions::new();
-    opts.write(true);
-    if force {
-        opts.create(true).truncate(true);
-    } else {
-        opts.create_new(true);
-    }
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     if secret {
         use std::os::unix::fs::OpenOptionsExt;
@@ -192,6 +187,72 @@ fn write_file(path: &Path, data: &[u8], secret: bool, force: bool) -> Result<(),
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     file.sync_all()
         .map_err(|e| format!("failed to sync {}: {e}", path.display()))
+}
+
+/// Writes `seed.bin`, `public_key.bin`, and `cache.bin`.
+///
+/// With `force`, all three files are written and synced to sibling temporary files before any
+/// existing file is replaced, so a write/sync error leaves the previous key untouched.
+fn write_key_files(
+    seed_path: &Path,
+    pk_path: &Path,
+    cache_path: &Path,
+    seed: &[u8],
+    pk: &[u8],
+    cache: &[u8],
+    force: bool,
+) -> Result<(), String> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    // Replace `seed.bin` last because it is the root of truth from which pk/cache derive.
+    let files = [
+        (cache_path, cache, false),
+        (pk_path, pk, false),
+        (seed_path, seed, true),
+    ];
+    let targets: [PathBuf; 3] = files.map(|(dst, _, _)| {
+        if force {
+            let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("keyfile");
+            dst.with_file_name(format!(".{name}.tmp.{pid}.{nanos}"))
+        } else {
+            dst.to_path_buf()
+        }
+    });
+
+    for (i, ((_, data, secret), path)) in files.iter().zip(&targets).enumerate() {
+        if let Err(err) = write_new_file(path, data, *secret) {
+            for p in &targets[..i] {
+                let _ = fs::remove_file(p);
+            }
+            return Err(err);
+        }
+    }
+
+    if force {
+        for (i, ((dst, _, _), tmp)) in files.iter().zip(&targets).enumerate() {
+            if let Err(err) = fs::rename(tmp, dst) {
+                for p in &targets[i..] {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(format!(
+                    "failed to replace {} with {}: {err}",
+                    dst.display(),
+                    tmp.display()
+                ));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(dir) = seed_path.parent()
+        && let Ok(d) = fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+
+    Ok(())
 }
 
 fn read_seed(path: &Path) -> Result<ZeroizingSeed, String> {
@@ -299,9 +360,15 @@ fn run_xmss_keygen(args: XmssKeygenArgs) -> Result<(), String> {
     let pk_bytes = key.public_key().to_bytes();
     let cache_bytes = key.cache_to_bytes();
 
-    write_file(&seed_path, &key_seed.0, true, args.force)
-        .and_then(|()| write_file(&pk_path, &pk_bytes, false, args.force))
-        .and_then(|()| write_file(&cache_path, &cache_bytes, false, args.force))?;
+    write_key_files(
+        &seed_path,
+        &pk_path,
+        &cache_path,
+        &key_seed.0,
+        &pk_bytes,
+        &cache_bytes,
+        args.force,
+    )?;
 
     let (first, last) = key.leaf_indices().into_inner();
     println!("public_key:   {}", hex(&pk_bytes));
@@ -335,9 +402,15 @@ fn run_vrf_keygen(args: VrfKeygenArgs) -> Result<(), String> {
     let pk_bytes = key.public_key().to_bytes();
     let cache_bytes = key.cache_to_bytes();
 
-    write_file(&seed_path, &key_seed.0, true, args.force)
-        .and_then(|()| write_file(&pk_path, &pk_bytes, false, args.force))
-        .and_then(|()| write_file(&cache_path, &cache_bytes, false, args.force))?;
+    write_key_files(
+        &seed_path,
+        &pk_path,
+        &cache_path,
+        &key_seed.0,
+        &pk_bytes,
+        &cache_bytes,
+        args.force,
+    )?;
 
     let (first, last) = key.slots().into_inner();
     println!("public_key:  {}", hex(&pk_bytes));
@@ -388,5 +461,73 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "eth-xmss-vrf-cli-test-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_key_files_stages_force_replacement_and_cleans_temps() {
+        let dir = test_dir("force-replace");
+        let seed_p = dir.join("seed.bin");
+        let pk_p = dir.join("public_key.bin");
+        let cache_p = dir.join("cache.bin");
+
+        write_key_files(&seed_p, &pk_p, &cache_p, b"old-seed", b"old-pk", b"old-cache", false)
+            .unwrap();
+        // Without --force, existing files are rejected and left untouched.
+        assert!(
+            write_key_files(&seed_p, &pk_p, &cache_p, b"new-seed", b"new-pk", b"new-cache", false)
+                .is_err()
+        );
+        assert_eq!(fs::read(&seed_p).unwrap(), b"old-seed");
+
+        // With --force, all three files are replaced and no temp files remain.
+        write_key_files(&seed_p, &pk_p, &cache_p, b"new-seed", b"new-pk", b"new-cache", true)
+            .unwrap();
+        assert_eq!(fs::read(&seed_p).unwrap(), b"new-seed");
+        assert_eq!(fs::read(&pk_p).unwrap(), b"new-pk");
+        assert_eq!(fs::read(&cache_p).unwrap(), b"new-cache");
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries.len(), 3, "unexpected leftover temp files: {entries:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_key_files_preserves_existing_seed_on_staging_failure() {
+        let dir = test_dir("preserve-on-error");
+        let seed_p = dir.join("seed.bin");
+        let pk_p = dir.join("public_key.bin");
+        let cache_p = dir.join("cache.bin");
+        write_key_files(&seed_p, &pk_p, &cache_p, b"orig-seed", b"orig-pk", b"orig-cache", false)
+            .unwrap();
+
+        // Pointing cache_path into a non-existent directory causes staging to fail before any rename.
+        let bad_cache = dir.join("missing-subdir").join("cache.bin");
+        assert!(
+            write_key_files(&seed_p, &pk_p, &bad_cache, b"new-seed", b"new-pk", b"new-cache", true)
+                .is_err()
+        );
+        assert_eq!(fs::read(&seed_p).unwrap(), b"orig-seed");
+        assert_eq!(fs::read(&pk_p).unwrap(), b"orig-pk");
+        assert_eq!(fs::read(&cache_p).unwrap(), b"orig-cache");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -346,6 +346,40 @@ func TestVrfKnownAnswersAndRejects(t *testing.T) {
 	}
 }
 
+func TestCopiedKeyValuesShareOwnership(t *testing.T) {
+	xmssSeed := Seed{0x21}
+	xmssKey, err := XmssSecretKeyFromSeed(xmssSeed, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmssCopy := *xmssKey
+	if err := xmssKey.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := xmssCopy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := xmssCopy.PublicKey(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("copied XMSS key after Close: err = %v, want ErrClosed", err)
+	}
+
+	vrfSeed := Seed{0x22}
+	vrfKey, err := VrfSecretKeyFromSeed(vrfSeed, 0, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vrfCopy := *vrfKey
+	if err := vrfKey.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vrfCopy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vrfCopy.PublicKey(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("copied VRF key after Close: err = %v, want ErrClosed", err)
+	}
+}
+
 func unhex(t *testing.T, s string) []byte {
 	t.Helper()
 	out, err := hex.DecodeString(s)

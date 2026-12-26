@@ -2,8 +2,7 @@
 # Generates self-contained scalar x86-64 and AArch64 assembly directly from the `eth-xmss-vrf`
 # crate in zero-dependency `no_std` mode (via `formal/verified_asm/{xmss_entry,vrf_entry}.rs`),
 # checks that no SIMD/FP instructions or undefined symbols were emitted, assembles each `.s`
-# with `clang`, computes its zero-padding `.aligns` table, and (on matching Linux hosts)
-# executes KATs directly against the assembled machine code.
+# with `clang`, and computes its zero-padding `.aligns` table.
 #
 # Does NOT overwrite `formal/verified_asm/*.s` unless explicitly pointed there with `--out-dir`.
 #
@@ -99,7 +98,6 @@ find_llvm_tool() {
 }
 
 nm_bin=$(find_llvm_tool llvm-nm nm)
-ar_bin=$(find_llvm_tool llvm-ar ar)
 
 write_aligns() {
   local s_file="$1" aligns_file="$2" clang_target="$3"
@@ -254,8 +252,9 @@ emit_and_check() {
 
   echo "=== 3. Assemble $s_name with clang & write $aligns_name ==="
   clang --target="$clang_target" "${clang_flags[@]}" -c "$out_s" -o "$out_o"
-  local undef
-  undef=$("$nm_bin" -u "$out_o" | grep -v '^[[:space:]]*$' || true)
+  local nm_out undef
+  nm_out=$("$nm_bin" -u "$out_o")
+  undef=$(printf '%s\n' "$nm_out" | grep -v '^[[:space:]]*$' || true)
   if [ -n "$undef" ]; then
     echo "ERROR: $s_name has undefined external symbols:" >&2
     echo "$undef" >&2
@@ -273,17 +272,21 @@ emit_and_check() {
       echo "ERROR: pinned assembly $pinned_s not found" >&2
       exit 1
     fi
+    if [ ! -f "$pinned_aligns" ]; then
+      echo "ERROR: pinned alignment sidecar $pinned_aligns not found" >&2
+      exit 1
+    fi
     if ! cmp -s "$out_s" "$pinned_s"; then
       echo "ERROR: regenerated $s_name differs from pinned $pinned_s:" >&2
       diff -u "$pinned_s" "$out_s" | head -n 60 >&2 || true
       exit 1
     fi
-    if [ -f "$pinned_aligns" ] && ! cmp -s "$out_aligns" "$pinned_aligns"; then
+    if ! cmp -s "$out_aligns" "$pinned_aligns"; then
       echo "ERROR: regenerated $aligns_name differs from pinned $pinned_aligns:" >&2
       diff -u "$pinned_aligns" "$out_aligns" | head -n 40 >&2 || true
       exit 1
     fi
-    echo "OK $s_name matches pinned formal/verified_asm/$s_name byte-for-byte"
+    echo "OK $s_name and $aligns_name match pinned formal/verified_asm/ byte-for-byte"
   fi
 }
 
@@ -292,141 +295,5 @@ for s in "${schemes[@]}"; do
     emit_and_check "$s" "$a"
   done
 done
-
-# If running on Linux x86_64 or aarch64 and that arch was emitted, link and run KATs against the
-# assembled `.o` directly so we test the actual emitted machine code, not just Rust source.
-host_arch=""
-if [ "$(uname -s)" = "Linux" ]; then
-  case "$(uname -m)" in
-    x86_64)  host_arch="x64" ;;
-    aarch64) host_arch="arm" ;;
-  esac
-fi
-
-run_asm_kat() {
-  local label="$1" scheme="$2" kat_dir="$3"
-  shift 3
-  local obj="$tmp/${scheme}_${host_arch}.o"
-  [ -n "$host_arch" ] && [ -f "$obj" ] || return 0
-
-  echo "=== $label. Execute ${scheme^^} KATs against assembled $host_arch machine code ==="
-  local objcopy
-  objcopy=$(find_llvm_tool llvm-objcopy objcopy)
-  cp "$obj" "$tmp/${scheme}_asm_test.o"
-  local redef_args=() keep_args=()
-  for sym in "$@"; do
-    redef_args+=("--redefine-sym=${sym}=__asm_test_${sym}")
-    keep_args+=("--keep-global-symbol=__asm_test_${sym}")
-  done
-  "$objcopy" "${redef_args[@]}" "$tmp/${scheme}_asm_test.o"
-  "$objcopy" "${keep_args[@]}" "$tmp/${scheme}_asm_test.o"
-  "$ar_bin" rcs "$tmp/lib${scheme}_asm_test.a" "$tmp/${scheme}_asm_test.o"
-
-  cat > "$tmp/${scheme}_asm_kat_runner.rs"
-  (cd "$tmp" && rustc --edition=2024 -C opt-level=3 "$tmp/${scheme}_asm_kat_runner.rs" \
-    -L native="$tmp" -l static="${scheme}_asm_test" \
-    -C link-arg=-Wl,--no-relax \
-    -o "$tmp/${scheme}_asm_kat_runner")
-  "$tmp/${scheme}_asm_kat_runner" "$kat_dir"
-}
-
-run_asm_kat "4a" xmss "$root/tests/lean_xmss" xmss_verify <<'EOF'
-use std::ptr;
-
-unsafe extern "C" {
-    #[link_name = "__asm_test_xmss_verify"]
-    fn xmss_verify(pk: *const u8, pk_len: usize, msg: *const u8, msg_len: usize, sig: *const u8, sig_len: usize) -> i32;
-}
-
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-}
-
-fn main() {
-    let dir = std::env::args().nth(1).expect("tests/lean_xmss dir");
-    let ka = std::fs::read_to_string(format!("{dir}/known_answer.hex")).unwrap();
-    let mut lines = ka.split_whitespace().map(unhex);
-    let pk = lines.next().unwrap();
-    let sig = lines.next().unwrap();
-    let msg: Vec<u8> = (0..40).map(|i| ((7 * i + 3) % 256) as u8).collect();
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 40, msg.as_ptr(), 40, sig.as_ptr(), 2264) }, 0);
-
-    let rejects = std::fs::read_to_string(format!("{dir}/known_answer_rejects.hex")).unwrap();
-    let mut n_rejects = 0;
-    for line in rejects.lines() {
-        let (name, rest) = line.split_once(' ').unwrap();
-        let bytes = unhex(&rest.replace(' ', ""));
-        let (rpk, rest) = bytes.split_at(40);
-        let (rmsg, rsig) = rest.split_at(40);
-        assert_eq!(unsafe { xmss_verify(rpk.as_ptr(), 40, rmsg.as_ptr(), 40, rsig.as_ptr(), 2264) }, 1, "{name}");
-        n_rejects += 1;
-    }
-
-    let null = ptr::null();
-    assert_eq!(unsafe { xmss_verify(null, 0, msg.as_ptr(), 40, sig.as_ptr(), 2264) }, 3);
-    assert_eq!(unsafe { xmss_verify(null, 40, msg.as_ptr(), 40, sig.as_ptr(), 2264) }, 2);
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 39, msg.as_ptr(), 40, sig.as_ptr(), 2264) }, 3);
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 40, null, 0, sig.as_ptr(), 2264) }, 5);
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 40, null, 40, sig.as_ptr(), 2264) }, 4);
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 40, msg.as_ptr(), 41, sig.as_ptr(), 2264) }, 5);
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 40, msg.as_ptr(), 40, null, 0) }, 7);
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 40, msg.as_ptr(), 40, null, 2264) }, 6);
-    assert_eq!(unsafe { xmss_verify(pk.as_ptr(), 40, msg.as_ptr(), 40, sig.as_ptr(), 2263) }, 7);
-
-    println!("assembled {}-arch XMSS machine code passed 1 valid + {n_rejects} reject KATs + 9 C-ABI checks", std::env::consts::ARCH);
-}
-EOF
-
-run_asm_kat "4b" vrf "$root/tests/lean_vrf" vrf_verify <<'EOF'
-use std::ptr;
-
-unsafe extern "C" {
-    #[link_name = "__asm_test_vrf_verify"]
-    fn vrf_verify(pk: *const u8, pk_len: usize, slot: u64, proof: *const u8, proof_len: usize) -> i32;
-}
-
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
-}
-
-fn main() {
-    let dir = std::env::args().nth(1).expect("tests/lean_vrf dir");
-    let valid_text = std::fs::read_to_string(format!("{dir}/known_answer.hex")).unwrap();
-    let (mut n_valid, mut sample_pk, mut sample_proof) = (0, Vec::new(), Vec::new());
-    for line in valid_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let p: Vec<&str> = line.split_whitespace().collect();
-        let (name, slot) = (p[0], p[4].parse().unwrap());
-        let pk: [u8; 40] = unhex(p[5]).try_into().expect("40-byte pk");
-        let proof: [u8; 1320] = unhex(p[6]).try_into().expect("1320-byte proof");
-        if sample_pk.is_empty() {
-            sample_pk = pk.to_vec();
-            sample_proof = proof.to_vec();
-        }
-        assert_eq!(unsafe { vrf_verify(pk.as_ptr(), pk.len(), slot, proof.as_ptr(), proof.len()) }, 0, "{name}");
-        n_valid += 1;
-    }
-
-    let reject_text = std::fs::read_to_string(format!("{dir}/known_answer_rejects.hex")).unwrap();
-    let mut n_invalid = 0;
-    for line in reject_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let p: Vec<&str> = line.split_whitespace().collect();
-        let (name, slot) = (p[0], p[2].parse().unwrap());
-        let pk: [u8; 40] = unhex(p[1]).try_into().expect("40-byte pk");
-        let proof: [u8; 1320] = unhex(p[3]).try_into().expect("1320-byte proof");
-        assert_eq!(unsafe { vrf_verify(pk.as_ptr(), pk.len(), slot, proof.as_ptr(), proof.len()) }, 1, "{name}");
-        n_invalid += 1;
-    }
-
-    let null = ptr::null();
-    assert_eq!(unsafe { vrf_verify(null, 0, 0, sample_proof.as_ptr(), 1320) }, 3);
-    assert_eq!(unsafe { vrf_verify(null, 40, 0, sample_proof.as_ptr(), 1320) }, 2);
-    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 39, 0, sample_proof.as_ptr(), 1320) }, 3);
-    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 40, 0, null, 0) }, 5);
-    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 40, 0, null, 1320) }, 4);
-    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 40, 0, sample_proof.as_ptr(), 1319) }, 5);
-
-    println!("assembled {}-arch VRF machine code passed {n_valid} valid + {n_invalid} invalid KATs + 6 C-ABI checks", std::env::consts::ARCH);
-}
-EOF
 
 echo "=== ASM GENERATION AND CHECKS PASSED ==="

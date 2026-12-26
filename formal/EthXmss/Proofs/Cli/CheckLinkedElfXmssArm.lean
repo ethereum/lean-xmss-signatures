@@ -30,6 +30,7 @@ open EthXmss.Proofs.Elf.Binary.CliArgs
 
 def usage : String :=
   "usage: check-linked-elf-xmss-arm [--allow-aarch64-adrp-relax] [--no-require-caller] [--entry-hint NAME=ADDR] ELF...\n\
+   --allow-aarch64-adrp-relax is a heuristic/non-theorem-backed mode (the linked-ELF theorem proves strict mode only).\n\
    The caller check (on by default) requires a call (`bl`, `b`, or `blr`/`br` through a read-only GOT slot)\n\
    from outside the proved code to `xmss_verify`; it is an accident gate, not a proof."
 
@@ -56,8 +57,11 @@ def checkBytes (elfBytes : ByteArray) (cli : ElfCliArgs) : Except String String 
   for ((lbl, bs), va) in spec.rodataSecs.zip lay.rodataAddrs do
     lines := lines ++ [s!"  rodata {lbl}: {hexNat va} ({bs.length} B)"]
   let totalInsns := (spec.codeFns.map fun p => countArmInstrs p.2).foldl (· + ·) 0
-  let relaxNote := if cli.allowAdrpRelax then ", adrp-relax" else ""
-  let header := s!"OK aarch64 ({spec.codeFns.length} functions, {totalInsns} instructions, {spec.rodataSecs.length} rodata tables{relaxNote})"
+  let header :=
+    if cli.allowAdrpRelax then
+      s!"OK (NON-THEOREM-BACKED adrp-relax) aarch64 ({spec.codeFns.length} functions, {totalInsns} instructions, {spec.rodataSecs.length} rodata tables)"
+    else
+      s!"OK aarch64 ({spec.codeFns.length} functions, {totalInsns} instructions, {spec.rodataSecs.length} rodata tables)"
   pure (String.intercalate "\n" (header :: lines ++ callerLines))
 
 end CheckLinkedElfXmssArm

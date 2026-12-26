@@ -408,23 +408,31 @@ final class Native {
         }
         String platform = bundledPlatform();
         String library = switch (platform) {
-            case "macos-universal" -> "libeth_xmss_vrf_native.dylib";
+            case "macos-aarch64", "macos-x86_64", "macos-universal" -> "libeth_xmss_vrf_native.dylib";
             case "windows-x86_64" -> "eth_xmss_vrf_native.dll";
             default -> "libeth_xmss_vrf_native.so";
         };
-        try (InputStream bundled = Native.class.getResourceAsStream("native/" + platform + "/" + library)) {
+        InputStream stream = Native.class.getResourceAsStream("native/" + platform + "/" + library);
+        String resolvedPlatform = platform;
+        if (stream == null && (platform.equals("macos-aarch64") || platform.equals("macos-x86_64"))) {
+            stream = Native.class.getResourceAsStream("native/macos-universal/" + library);
+            if (stream != null) {
+                resolvedPlatform = "macos-universal";
+            }
+        }
+        try (InputStream bundled = stream) {
             if (bundled == null) {
                 throw new IllegalStateException("this eth-xmss-vrf jar bundles no native library for " + platform
                     + "; set -D" + NATIVE_PATH_PROPERTY + " to an eth-xmss-vrf native library built for this platform");
             }
-            if (platform.equals("windows-x86_64")) {
-                return lookupBundled(cachedLibrary(bundled.readAllBytes(), library), platform);
+            if (resolvedPlatform.equals("windows-x86_64")) {
+                return lookupBundled(cachedLibrary(bundled.readAllBytes(), library), resolvedPlatform);
             }
             Path directory = Files.createTempDirectory("eth-xmss-vrf-");
             Path file = directory.resolve(library);
             try {
                 Files.copy(bundled, file);
-                return lookupBundled(file, platform);
+                return lookupBundled(file, resolvedPlatform);
             } finally {
                 Files.deleteIfExists(file);
                 Files.deleteIfExists(directory);
@@ -485,7 +493,9 @@ final class Native {
         String os = System.getProperty("os.name", "");
         String arch = System.getProperty("os.arch", "");
         boolean x86_64 = arch.equals("amd64") || arch.equals("x86_64");
-        if (os.startsWith("Mac OS X")) return "macos-universal";
+        boolean arm64 = arch.equals("aarch64") || arch.equals("arm64");
+        if (os.startsWith("Mac OS X") && x86_64) return "macos-x86_64";
+        if (os.startsWith("Mac OS X") && arm64) return "macos-aarch64";
         if (os.equals("Linux") && x86_64) return "linux-x86_64";
         if (os.equals("Linux") && arch.equals("aarch64")) return "linux-aarch64";
         if (os.startsWith("Windows") && x86_64) return "windows-x86_64";

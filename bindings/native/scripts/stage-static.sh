@@ -11,14 +11,21 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 bindings_dir=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 rust_target=$1
 archive_dir=$2
-target_dir=${CARGO_TARGET_DIR:-"$bindings_dir/target"}
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    case "$CARGO_TARGET_DIR" in
+    /*) target_dir=$CARGO_TARGET_DIR ;;
+    *) target_dir="$(pwd)/$CARGO_TARGET_DIR" ;;
+    esac
+else
+    target_dir="$bindings_dir/target"
+fi
 
 build_static() {
     if command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1; then
-        (cd "$bindings_dir" && cargo-zigbuild rustc --manifest-path "$bindings_dir/native/Cargo.toml" --release \
+        (cd "$bindings_dir" && CARGO_TARGET_DIR="$target_dir" cargo-zigbuild rustc --manifest-path "$bindings_dir/native/Cargo.toml" --release \
             --target "$1" --crate-type staticlib)
     else
-        (cd "$bindings_dir" && cargo rustc --manifest-path "$bindings_dir/native/Cargo.toml" --release \
+        (cd "$bindings_dir" && CARGO_TARGET_DIR="$target_dir" cargo rustc --manifest-path "$bindings_dir/native/Cargo.toml" --release \
             --target "$1" --crate-type staticlib)
     fi
 }
