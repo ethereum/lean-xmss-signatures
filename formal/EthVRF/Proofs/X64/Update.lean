@@ -22,8 +22,9 @@ open EthVRF.Asm.X64.Vrf EthVRF.Proofs.X64.Mem EthVRF.Proofs.Common
 
 @[expose] public section
 
-/-- Stack bytes below entry RSP used by `Hasher::update` on the short path: 56 frame + 8 (`memcpy` ret). -/
-abbrev updateShortStack : Nat := 64
+/-- Stack bytes below entry RSP used by `Hasher::update` on the short path:
+56 frame + 8 (`memcpy` ret) + 8 (`memcpy` push). -/
+abbrev updateShortStack : Nat := 72
 
 /-- Precondition for `Hasher::update(h, data, len)` on the short-input path (`pos + len < 136 ∧ 0 < len`). -/
 def UpdateShortPre [Labels] (pos : Nat) (m : MachineData) : Prop :=
@@ -95,6 +96,21 @@ private theorem eval_orb_merge_eq_zero [Labels] (env : Env) (a b : Sym) (p q : S
   rw [hp, hq]
   exact orb_zero_zero _ _
 
+private theorem sb_add8 (sp : BitVec 64) :
+    sp - 72#64 + 8#64 = sp - 64#64 := by
+  apply BitVec.eq_of_toNat_eq; have := sp.isLt
+  simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
+
+private theorem sb_add16 (sp : BitVec 64) :
+    sp - 72#64 + 16#64 = sp - 56#64 := by
+  apply BitVec.eq_of_toNat_eq; have := sp.isLt
+  simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
+
+private theorem b8_sub8 (sp : BitVec 64) :
+    sp - 64#64 - 8#64 = sp - 72#64 := by
+  apply BitVec.eq_of_toNat_eq; have := sp.isLt
+  simp only [BitVec.toNat_sub, BitVec.toNat_ofNat]; omega
+
 private theorem frame_sub_add (sp : BitVec 64) :
     sp - 64#64 + 8#64 = sp - 56#64 := by
   apply BitVec.eq_of_toNat_eq; have := sp.isLt
@@ -128,7 +144,7 @@ variable [Host] {k : Nat}
 
 /-- **`Hasher::update` on the short-input path (`pos + len < 136 ∧ 0 < len`).** -/
 theorem update_short_spec (hp : Placed Update.code k)
-    (hmemcpy : Spec (Labels.label Memcpy.entryLabel) MemcpyPre MemcpyPost)
+    (hmemcpy : Spec (Labels.label Memcpy.entryLabel) VrfMemcpyPre VrfMemcpyPost)
     {m0 : MachineData} {pos : Nat} (hpre : UpdateShortPre pos m0) :
     Eventually (step1 Host.exe)
       (fun st => st.pc = retOf m0 ∧ rspOf st.data = rspOf m0 + 8#64 ∧ UpdateShortPost pos m0 st.data)
@@ -139,21 +155,30 @@ theorem update_short_spec (hp : Placed Update.code k)
   set data := m0.regs.get64 .rsi
   set len := (m0.regs.get64 .rdx).toNat
   set frm := rspOf m0 - 56#64
-  have hsp64 : 64 ≤ (rspOf m0).toNat := hstk.1
+  set b8 := rspOf m0 - 64#64
+  set sb := stackBelow m0 updateShortStack
+  have hsp72 : 72 ≤ (rspOf m0).toNat := hstk.1
   have hsp8 : (rspOf m0).toNat + 8 ≤ 2 ^ 64 := hstk.2.1
   have hspLt : (rspOf m0).toNat < 2 ^ 64 := (rspOf m0).isLt
-  have hsbToNat : (stackBelow m0 64).toNat = (rspOf m0).toNat - 64 := sub_toNat hsp64
+  have hsbToNat : sb.toNat = (rspOf m0).toNat - 72 := sub_toNat hsp72
+  have hb8ToNat : b8.toNat = (rspOf m0).toNat - 64 := sub_toNat (by omega)
   have hfrmToNat : frm.toNat = (rspOf m0).toNat - 56 := sub_toNat (by omega)
   have hfrmNw : NoWrap frm 64 := by unfold NoWrap; rw [hfrmToNat]; omega
-  have hsbNw : NoWrap (stackBelow m0 64) 72 := by unfold NoWrap; rw [hsbToNat]; omega
+  have hb8Nw : NoWrap b8 72 := by unfold NoWrap; rw [hb8ToNat]; omega
+  have hsbNw : NoWrap sb 80 := by unfold NoWrap; rw [hsbToNat]; omega
   have hfrmMap : Mapped m0.dmem frm 64 := fun i hi => by
-    have := hstk.2.2 (8 + i) (by show 8 + i < 64 + 8; omega)
-    rwa [show rspOf m0 - BitVec.ofNat 64 updateShortStack + BitVec.ofNat 64 (8 + i) =
+    have := hstk.2.2 (16 + i) (by show 16 + i < 72 + 8; omega)
+    rwa [show rspOf m0 - BitVec.ofNat 64 updateShortStack + BitVec.ofNat 64 (16 + i) =
           frm + BitVec.ofNat 64 i by
-      rw [← addr_add, show rspOf m0 - BitVec.ofNat 64 updateShortStack + 8#64 = frm from frame_sub_add _]] at this
+      rw [← addr_add, show rspOf m0 - BitVec.ofNat 64 updateShortStack + 16#64 = frm from sb_add16 _]] at this
+  have hb8Map : Mapped m0.dmem b8 72 := fun i hi => by
+    have := hstk.2.2 (8 + i) (by show 8 + i < 72 + 8; omega)
+    rwa [show rspOf m0 - BitVec.ofNat 64 updateShortStack + BitVec.ofNat 64 (8 + i) =
+          b8 + BitVec.ofNat 64 i by
+      rw [← addr_add, show rspOf m0 - BitVec.ofNat 64 updateShortStack + 8#64 = b8 from sb_add8 _]] at this
   have hapFrmH : Apart frm 64 h 344 := by
     unfold Apart at hapH ⊢
-    change h.toNat + 344 ≤ (stackBelow m0 64).toNat ∨ (stackBelow m0 64).toNat + 72 ≤ h.toNat at hapH
+    change h.toNat + 344 ≤ sb.toNat ∨ sb.toNat + 80 ≤ h.toNat at hapH
     rw [hsbToNat] at hapH; rw [hfrmToNat]; omega
   rw [hp.label Update.entry_at]
   -- Step 1: b0 (prologue + bounds check)
@@ -217,8 +242,8 @@ theorem update_short_spec (hp : Placed Update.code k)
     have hnwG := (hgot.1 "memcpy" (by simp)).2.1
     have hapG := (hgot.1 "memcpy" (by simp)).2.2.1
     unfold NoWrap at hnwG; unfold Apart at hapG
-    change (gotAddr "memcpy").toNat + 8 ≤ (stackBelow m0 64).toNat ∨
-      (stackBelow m0 64).toNat + 72 ≤ (gotAddr "memcpy").toNat at hapG
+    change (gotAddr "memcpy").toNat + 8 ≤ sb.toNat ∨
+      sb.toNat + 80 ≤ (gotAddr "memcpy").toNat at hapG
     rw [hsbToNat] at hapG
     rw [inRange_iff (by unfold NoWrap at hfrmNw; omega), add_toNat (by omega), hfrmToNat]; omega
   let env1 := Env.ofMachine st0.data [(gotAddr "memcpy", 8)]
@@ -316,31 +341,31 @@ theorem update_short_spec (hp : Placed Update.code k)
       exact eval_orb_merge_eq_zero _ _ _ _ _ ha1 ha2
   -- Step 4: b8 (set up args & call memcpy)
   let retAddr8 := Host.addrOf (k + Update.b8Offset + Update.b8.length)
-  let env8 := Env.ofMachine st4.data [(stackBelow m0 64, 72)] (fun _ => 0) retAddr8.toBitVec
+  let env8 := Env.ofMachine st4.data [(b8, 72)] (fun _ => 0) retAddr8.toBitVec
   have hwf8 : env8.WF := Env.wf_of ⟨⟨fun i hi => by
     show (st4.data.dmem.get? _).isSome = true
-    rw [hd4]; exact hke0 _ (hstk.2.2 i hi), hsbNw⟩, trivial⟩ (List.pairwise_singleton _ _)
+    rw [hd4]; exact hke0 _ (hb8Map i hi), hb8Nw⟩, trivial⟩ (List.pairwise_singleton _ _)
   have hm8 : Match env8 startB8 st4.data :=
     match_ofMachine ⟨rfl, trivial⟩
-      ⟨show st4.data.regs.get64 .rsp = stackBelow m0 64 + BitVec.ofInt 64 8 by
+      ⟨show st4.data.regs.get64 .rsp = b8 + BitVec.ofInt 64 8 by
           rw [hrsp4]; exact (frame_sub_add _).symm,
        hrbp4, trivial⟩
       trivial trivial trivial
   refine exec_at (infix_of Update.b8_in_code (by simp [Update.b8]) hp) upd_b8 hwf8 (fun _ _ => rfl)
     hpc4' hm8 fun st8 hm8' hpc8 => ?_
-  have hb8S : env8.regions[0]? = some (stackBelow m0 64, 72) := rfl
+  have hb8S : env8.regions[0]? = some (b8, 72) := rfl
   have hke8 : Kept m0.dmem st8.data.dmem := fun p hp' =>
     hm8'.kept hwf8 p (by show (st4.data.dmem.get? p).isSome = true; rw [hd4]; exact hke0 p hp')
-  have hsame8_4 : SameOutside st4.data.dmem st8.data.dmem (InRange (stackBelow m0 64) 8) :=
+  have hsame8_4 : SameOutside st4.data.dmem st8.data.dmem (InRange b8 8) :=
     same_region hm8' hwf8 hb8S (by decide) (by decide)
-  have hsame8 : SameOutside m0.dmem st8.data.dmem (InRange (stackBelow m0 64) 64) := fun p hp' => by
+  have hsame8 : SameOutside m0.dmem st8.data.dmem (InRange sb 72) := fun p hp' => by
     rw [hsame8_4 p (fun h8 => hp' (by
-      rw [inRange_iff (by unfold NoWrap at hsbNw; omega)] at h8 ⊢; omega)),
+      rw [inRange_iff (by unfold NoWrap at hb8Nw; omega), hb8ToNat] at h8
+      rw [inRange_iff (by unfold NoWrap at hsbNw; omega), hsbToNat]; omega)),
       hd4, hsame0 p (fun h56 => hp' (by
-        rw [inRange_iff (by unfold NoWrap at hfrmNw; omega)] at h56
-        rw [inRange_iff (by unfold NoWrap at hsbNw; omega), hsbToNat]
-        rw [hfrmToNat] at h56; omega))]
-  have hrsp8 : rspOf st8.data = stackBelow m0 64 := (hm8'.regs .rsp _ rfl).trans (BitVec.add_zero _)
+        rw [inRange_iff (by unfold NoWrap at hfrmNw; omega), hfrmToNat] at h56
+        rw [inRange_iff (by unfold NoWrap at hsbNw; omega), hsbToNat]; omega))]
+  have hrsp8 : rspOf st8.data = b8 := (hm8'.regs .rsp _ rfl).trans (BitVec.add_zero _)
   have hrdi8 : st8.data.regs.get64 .rdi = h + BitVec.ofNat 64 (200 + pos) := by
     have h' := hm8'.regs .rdi _ rfl
     simp only [Sym.eval, BinOp.apply, low_W64, ext_W64, Env.ofMachine_regs, env8, hr15_4, hrdi4] at h'
@@ -364,19 +389,14 @@ theorem update_short_spec (hp : Placed Update.code k)
   have hdstApartD : Apart (h + BitVec.ofNat 64 (200 + pos)) len data len := by
     unfold Apart at hapHD ⊢; unfold NoWrap at hnwH
     rw [add_toNat (by omega)]; omega
-  have hdstApartSp : Apart (h + BitVec.ofNat 64 (200 + pos)) len (stackBelow m0 64) 8 := by
-    unfold Apart at hapH ⊢; unfold NoWrap at hnwH
-    change h.toNat + 344 ≤ (stackBelow m0 64).toNat ∨ (stackBelow m0 64).toNat + 72 ≤ h.toNat at hapH
-    rw [add_toNat (by omega)]; omega
-  have hdstApartFrm : Apart (h + BitVec.ofNat 64 (200 + pos)) len (stackBelow m0 64) 72 := by
-    unfold Apart at hapH ⊢; unfold NoWrap at hnwH
-    change h.toNat + 344 ≤ (stackBelow m0 64).toNat ∨ (stackBelow m0 64).toNat + 72 ≤ h.toNat at hapH
-    rw [add_toNat (by omega)]; omega
-  have hmcPre : MemcpyPre st8.data := by
-    refine ⟨⟨by rw [hrsp8, hsbToNat]; omega, by rw [hrsp8, hsbToNat]; omega, fun i hi => by
-        rw [hrsp8, show stackBelow m0 64 - 0#64 = stackBelow m0 64 from BitVec.sub_zero _]
-        exact hke8 _ (hstk.2.2 i (by show i < 64 + 8; omega))⟩,
-      ?_, ?_, ?_, ?_, ?_, ?_⟩
+  have hstk8Sb : stackBelow st8.data 8 = sb := by
+    show rspOf st8.data - 8#64 = sb
+    rw [hrsp8]; exact b8_sub8 _
+  have hmcPre : VrfMemcpyPre st8.data := by
+    refine ⟨⟨by rw [hrsp8, hb8ToNat]; omega, by rw [hrsp8, hb8ToNat]; omega, fun i hi => by
+        rw [show rspOf st8.data - BitVec.ofNat 64 8 = sb from hstk8Sb]
+        exact hke8 _ (hstk.2.2 i (by show i < 72 + 8; omega))⟩,
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · show Mapped st8.data.dmem (st8.data.regs.get64 .rdi) (st8.data.regs.get64 .rdx).toNat
       rw [hrdi8, hrdx8]; exact hdstMap
     · show Mapped st8.data.dmem (st8.data.regs.get64 .rsi) (st8.data.regs.get64 .rdx).toNat
@@ -388,12 +408,19 @@ theorem update_short_spec (hp : Placed Update.code k)
     · show Apart (st8.data.regs.get64 .rdi) (st8.data.regs.get64 .rdx).toNat
           (st8.data.regs.get64 .rsi) (st8.data.regs.get64 .rdx).toNat
       rw [hrdi8, hrsi8, hrdx8]; exact hdstApartD
-    · show Apart (st8.data.regs.get64 .rdi) (st8.data.regs.get64 .rdx).toNat (rspOf st8.data) 8
-      rw [hrdi8, hrdx8, hrsp8]; exact hdstApartSp
+    · show Apart (st8.data.regs.get64 .rdi) (st8.data.regs.get64 .rdx).toNat (stackBelow st8.data 8) 16
+      rw [hrdi8, hrdx8, hstk8Sb]
+      unfold Apart at hapH ⊢; unfold NoWrap at hnwH
+      change h.toNat + 344 ≤ sb.toNat ∨ sb.toNat + 80 ≤ h.toNat at hapH
+      rw [add_toNat (by omega)]; omega
+    · show Apart (st8.data.regs.get64 .rsi) (st8.data.regs.get64 .rdx).toNat (stackBelow st8.data 8) 16
+      rw [hrsi8, hrdx8, hstk8Sb]
+      unfold Apart at hapD ⊢
+      change data.toNat + len ≤ sb.toNat ∨ sb.toNat + 80 ≤ data.toNat at hapD; omega
   have hret8 : retOf st8.data = retAddr8 := by
-    have hw8 : WordAt st8.data.dmem (stackBelow m0 64) retAddr8.toBitVec := by
+    have hw8 : WordAt st8.data.dmem b8 retAddr8.toBitVec := by
       simpa [Sym.eval, env8] using wordAt_write (o := 0) hm8' hb8S (by decide) rfl
-    have hload := loadInt_of_get? st8.data.dmem (stackBelow m0 64) 8
+    have hload := loadInt_of_get? st8.data.dmem b8 8
       (fun j => byteOf retAddr8.toBitVec j)
       (fun j hj => by
         have := hw8 j (by simp [hj])
@@ -407,16 +434,16 @@ theorem update_short_spec (hp : Placed Update.code k)
   obtain ⟨-, hcopied9, hsame9_8, hsav9⟩ := hmcPost
   dsimp only [EthXmss.Model.X64.reg] at hcopied9 hsame9_8
   rw [hrdi8, hrsi8, hrdx8] at hcopied9
-  rw [hrdi8, hrdx8] at hsame9_8
+  rw [hrdi8, hrdx8, hstk8Sb] at hsame9_8
   change BytesAt st9.data.dmem (h + BitVec.ofNat 64 (200 + pos)) (EthXmss.Model.X64.bytesOf st8.data.dmem data len) at hcopied9
-  change SameOutside st8.data.dmem st9.data.dmem (InRange (h + BitVec.ofNat 64 (200 + pos)) len) at hsame9_8
+  change SameOutside st8.data.dmem st9.data.dmem (fun p => InRange (h + BitVec.ofNat 64 (200 + pos)) len p ∨ InRange sb 8 p) at hsame9_8
   have hdataUnch : EthXmss.Model.X64.bytesOf st8.data.dmem data len = EthXmss.Model.X64.bytesOf m0.dmem data len := by
     apply List.map_congr_left
     intro i hi; rw [List.mem_range] at hi
     rw [hsame8 _ (fun hr => by
       rw [inRange_iff (by unfold NoWrap at hsbNw; omega), add_toNat (by unfold NoWrap at hnwD; omega)] at hr
       unfold Apart at hapD
-      change data.toNat + len ≤ (stackBelow m0 64).toNat ∨ (stackBelow m0 64).toNat + 72 ≤ data.toNat at hapD
+      change data.toNat + len ≤ sb.toNat ∨ sb.toNat + 80 ≤ data.toNat at hapD
       omega)]
   rw [hdataUnch] at hcopied9
   have hpc9' : st9.pc = Host.addrOf (k + Update.b9Offset) := by
@@ -430,8 +457,13 @@ theorem update_short_spec (hp : Placed Update.code k)
   have hrbx9 : st9.data.regs.get64 .rbx = m0.regs.get64 .rdx := (hsav9.1 .rbx (by decide)).trans hrbx8
   have hke9 : Kept m0.dmem st9.data.dmem := fun p hp' => hsav9.2 p (hke8 p hp')
   have hsame9 : SameOutside m0.dmem st9.data.dmem (fun a =>
-      InRange (h + BitVec.ofNat 64 (200 + pos)) len a ∨ InRange (stackBelow m0 64) 64 a) := fun p hp' => by
-    rw [hsame9_8 p (fun h1 => hp' (.inl h1)), hsame8 p (fun h2 => hp' (.inr h2))]
+      InRange (h + BitVec.ofNat 64 (200 + pos)) len a ∨ InRange sb 72 a) := fun p hp' => by
+    rw [hsame9_8 p (by
+      rintro (h1 | h2)
+      · exact hp' (.inl h1)
+      · exact hp' (.inr (by
+          rw [inRange_iff (by unfold NoWrap at hsbNw; omega)] at h2 ⊢; omega))),
+      hsame8 p (fun h2 => hp' (.inr h2))]
   -- Step 5: b9 (pos += len, store at h + 336, jb .LUpdate_7 = b3)
   let env9 := Env.ofMachine st9.data [(h, 344)]
   have hwf9 : env9.WF := Env.wf_of ⟨⟨fun i hi => hke9 _ (hmapH i hi), hnwH⟩, trivial⟩
@@ -448,7 +480,7 @@ theorem update_short_spec (hp : Placed Update.code k)
       · rw [inRange_iff (by unfold NoWrap at hsbNw; omega), addr_add,
             add_toNat (by unfold NoWrap at hnwH; omega)] at h2
         unfold Apart at hapH
-        change h.toNat + 344 ≤ (stackBelow m0 64).toNat ∨ (stackBelow m0 64).toNat + 72 ≤ h.toNat at hapH
+        change h.toNat + 344 ≤ sb.toNat ∨ sb.toNat + 80 ≤ h.toNat at hapH
         omega)]
     exact hposW i (by simp [hi])
   have hposLoad9 : env9.load 0 336 8 = BitVec.ofNat 64 pos := load_of_wordAt (r := 0) hpos9
@@ -476,7 +508,7 @@ theorem update_short_spec (hp : Placed Update.code k)
   have hsame10 : SameOutside m0.dmem st10.data.dmem (fun a =>
       InRange (h + BitVec.ofNat 64 (200 + pos)) len a ∨
       InRange (h + BitVec.ofNat 64 336) 8 a ∨
-      InRange (stackBelow m0 64) 64 a) := fun p hp' => by
+      InRange sb 72 a) := fun p hp' => by
     rw [hsame10_9 p (fun h2 => hp' (.inr (.inl h2))),
         hsame9 p (fun h1 => h1.elim (fun ha => hp' (.inl ha)) (fun hb => hp' (.inr (.inr hb))))]
   have hcopied10 : BytesAt st10.data.dmem (h + BitVec.ofNat 64 (200 + pos)) (EthXmss.Model.X64.bytesOf m0.dmem data len) := fun i hi => by
@@ -519,15 +551,21 @@ theorem update_short_spec (hp : Placed Update.code k)
   have hslotsEq : ∀ i < 56, 8 ≤ i →
       st11.data.dmem.get? (frm + BitVec.ofNat 64 i) = st0.data.dmem.get? (frm + BitVec.ofNat 64 i) := fun i hi h8 => by
     rw [hd11]
-    have hnot1 : ¬ InRange (h + BitVec.ofNat 64 (200 + pos)) len (frm + BitVec.ofNat 64 i) := by
-      rw [inRange_iff hdstNw, add_toNat (by unfold NoWrap at hnwH; omega), add_toNat (by unfold NoWrap at hfrmNw; omega), hfrmToNat]
-      unfold Apart at hapH; rw [hsbToNat] at hapH; omega
+    have hnot1 : ¬ (InRange (h + BitVec.ofNat 64 (200 + pos)) len (frm + BitVec.ofNat 64 i) ∨
+        InRange sb 8 (frm + BitVec.ofNat 64 i)) := by
+      rintro (h1 | h2)
+      · rw [inRange_iff hdstNw, add_toNat (by unfold NoWrap at hnwH; omega), add_toNat (by unfold NoWrap at hfrmNw; omega), hfrmToNat] at h1
+        unfold Apart at hapH; change h.toNat + 344 ≤ sb.toNat ∨ sb.toNat + 80 ≤ h.toNat at hapH
+        rw [hsbToNat] at hapH; omega
+      · rw [inRange_iff (by unfold NoWrap at hsbNw; omega), add_toNat (by unfold NoWrap at hfrmNw; omega), hfrmToNat, hsbToNat] at h2
+        omega
     have hnot2 : ¬ InRange (h + BitVec.ofNat 64 336) 8 (frm + BitVec.ofNat 64 i) := by
       rw [inRange_iff (by unfold NoWrap at hnwH; rw [add_toNat (by omega)]; omega),
           add_toNat (by unfold NoWrap at hnwH; omega), add_toNat (by unfold NoWrap at hfrmNw; omega), hfrmToNat]
-      unfold Apart at hapH; rw [hsbToNat] at hapH; omega
-    have hnot3 : ¬ InRange (stackBelow m0 64) 8 (frm + BitVec.ofNat 64 i) := by
-      rw [inRange_iff (by unfold NoWrap at hsbNw; omega), add_toNat (by unfold NoWrap at hfrmNw; omega), hfrmToNat, hsbToNat]
+      unfold Apart at hapH; change h.toNat + 344 ≤ sb.toNat ∨ sb.toNat + 80 ≤ h.toNat at hapH
+      rw [hsbToNat] at hapH; omega
+    have hnot3 : ¬ InRange b8 8 (frm + BitVec.ofNat 64 i) := by
+      rw [inRange_iff (by unfold NoWrap at hb8Nw; omega), add_toNat (by unfold NoWrap at hfrmNw; omega), hfrmToNat, hb8ToNat]
       omega
     rw [hsame10_9 _ hnot2, hsame9_8 _ hnot1, hsame8_4 _ hnot3, hd4]
   obtain ⟨s8, s16, s24, s32, s40, s48⟩ :=
@@ -552,10 +590,12 @@ theorem update_short_spec (hp : Placed Update.code k)
     rw [haddr, hd11, hsame10]
     rintro (h1 | h2 | h3)
     · rw [inRange_iff hdstNw, add_toNat (by unfold NoWrap at hnwH; omega), add_toNat (by omega)] at h1
-      unfold Apart at hapH; rw [hsbToNat] at hapH; omega
+      unfold Apart at hapH; change h.toNat + 344 ≤ sb.toNat ∨ sb.toNat + 80 ≤ h.toNat at hapH
+      rw [hsbToNat] at hapH; omega
     · rw [inRange_iff (by unfold NoWrap at hnwH; rw [add_toNat (by omega)]; omega),
           add_toNat (by unfold NoWrap at hnwH; omega), add_toNat (by omega)] at h2
-      unfold Apart at hapH; rw [hsbToNat] at hapH; omega
+      unfold Apart at hapH; change h.toNat + 344 ≤ sb.toNat ∨ sb.toNat + 80 ≤ h.toNat at hapH
+      rw [hsbToNat] at hapH; omega
     · rw [inRange_iff (by unfold NoWrap at hsbNw; omega), add_toNat (by omega), hsbToNat] at h3
       omega
   refine exec_at (infix_of Update.b12_in_code (by simp [Update.b12]) hp) upd_b12 hwf12 nofun

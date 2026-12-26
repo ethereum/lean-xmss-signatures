@@ -52,11 +52,10 @@ trap 'rm -rf "$tmp"' EXIT
 "$clang" --target="${arch}-unknown-linux-musl" $extra -c "$asm_dir/vrf-verify-${arch}.s" -o "$tmp/ref_vrf_asm.o"
 "$llvm_objcopy" \
     --redefine-sym=vrf_verify=__eth_vrf_proved_vrf_verify \
-    --redefine-sym=vrf_verify_checked=__eth_vrf_proved_vrf_verify_checked \
     "$tmp/ref_vrf_asm.o"
 "$llvm_objcopy" \
-    --keep-global-symbol=__eth_vrf_proved_vrf_verify_checked \
-    --set-symbol-visibility=__eth_vrf_proved_vrf_verify_checked=hidden \
+    --keep-global-symbol=__eth_vrf_proved_vrf_verify \
+    --set-symbol-visibility=__eth_vrf_proved_vrf_verify=hidden \
     "$tmp/ref_vrf_asm.o"
 
 if [ -n "$reference" ]; then

@@ -38,7 +38,7 @@ for arch in arm x64; do
   "$printer" "$tmp/vrf-$arch-ingested.s"
   clang --target="$target" "${as_flags[@]}" -c "$tmp/vrf-$arch-ingested.s" -o "$tmp/vrf-$arch-ingested.o"
   clang --target="$target" "${as_flags[@]}" -c "$rustc" -o "$tmp/vrf-$arch-rustc.o"
-  python3 "$here/compare.py" --entry vrf_verify --entry vrf_verify_checked \
+  python3 "$here/compare.py" --entry vrf_verify \
     "$tmp/vrf-$arch-rustc.o" "$tmp/vrf-$arch-ingested.o" || status=1
 done
 exit $status

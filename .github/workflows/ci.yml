@@ -54,8 +54,8 @@ jobs:
           targets: x86_64-unknown-none, aarch64-unknown-none-softfloat
       - name: Verify pinned XMSS assembly is byte-for-byte reproducible from src/xmss
         run: ./formal/scripts/gen-asm.sh --scheme xmss --verify-pinned
-      - name: Emit and verify scalar VRF assembly from src/vrf
-        run: ./formal/scripts/gen-asm.sh --scheme vrf
+      - name: Verify pinned VRF assembly is byte-for-byte reproducible from src/vrf
+        run: ./formal/scripts/gen-asm.sh --scheme vrf --verify-pinned
 
   bindings-rust:
     name: Bindings Rust & C ABI (${{ matrix.name }})

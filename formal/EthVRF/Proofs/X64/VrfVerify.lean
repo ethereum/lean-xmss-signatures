@@ -10,35 +10,24 @@ public import EthXmss.Proofs.Elf.X64.Frame
 # Verified x86-64 `vrf_verify` for leanVRF
 
 Proves:
-- `verify_correct`: full-memory functional correctness, write framing (2,560-byte stack only),
-  System V callee-saved register, `zmms`, and `df` preservation against `LeanVrf.verify`.
-- `verify_confined`: read/write confinement to the declared stack, inputs, `.rodata` tables,
-  and GOT slots (`memcpy`, `memset`, `memcmp`).
+- `verify_invalid`: invalid pointer/length rejection (`2..5`), confined to the 48-byte callee-save
+  stack slot and 8-byte return address (never dereferencing `pk` or `proof`), with full System V
+  callee-saved register, `zmms`, and `df` preservation.
+- `verify_valid_correct` & `verify_valid_confined`: valid-argument functional correctness (`0` iff
+  `LeanVrf.verify` accepts, else `1`), write framing (912-byte stack only), read/write confinement
+  to the declared stack, inputs, `.rodata` tables, and GOT slots (`memcpy`, `memset`, `memcmp`),
+  and System V ABI + `zmms` + `df` preservation.
 -/
 
 namespace EthVRF.Proofs.X64.VrfVerify
 
 open EthXmss.Model EthXmss.Model.X64 EthXmss.Model.X64.Sym EthXmss.Model.X64.KeccakF
 open EthVRF.Asm.X64.Vrf EthVRF.Proofs.X64.Mem EthVRF.Proofs.X64.KeccakF
-open EthVRF.Proofs.X64.Update EthVRF.Proofs.X64.Shake256 EthVRF.Proofs.Common
+open EthVRF.Proofs.X64.Update EthVRF.Proofs.X64.FinalizeShake EthVRF.Proofs.X64.Shake256
+open EthVRF.Proofs.Common
 open VrfAsm.Statement VrfAsm.Statement.X64
 
 public section
-
-private theorem b0a_in_code : b0a.IsInfixAt VrfVerify.code VrfVerify.entryOffset := by
-  have h : b0a ++ b0b = VrfVerify.b0 := List.take_append_drop _ _
-  have hinf := VrfVerify.b0_in_code
-  rw [← h] at hinf
-  exact (List.IsInfixAt.append hinf).1
-
-private theorem b0b_in_code : b0b.IsInfixAt VrfVerify.code (VrfVerify.entryOffset + b0a.length) := by
-  have h : b0a ++ b0b = VrfVerify.b0 := List.take_append_drop _ _
-  have hinf := VrfVerify.b0_in_code
-  rw [← h] at hinf
-  exact (List.IsInfixAt.append hinf).2
-
-private theorem b0b_next : VrfVerify.entryOffset + b0a.length + b0b.length = VrfVerify.b1Offset := by
-  decide
 
 private theorem leafDomainBytes_eq : leafDomainBytes = LeanVrf.leafDomain := by decide
 
@@ -51,6 +40,23 @@ private theorem roundConstsBytes_length : roundConstsBytes.length = 192 := by
   rw [roundConstsBytes_eq]
   show (Native.Keccak.wordsBytes EthXmss.Parameters.keccakRC).length = 192
   rw [Native.Keccak.Proof.length_wordsBytes]; rfl
+
+private theorem eval_test_eq0 (x : BitVec 64) :
+    CmpOp.apply .eq .W64 (BinOp.apply .and .W64 x x) 0#64 = decide (x = 0#64) := by
+  simp only [CmpOp.apply, BinOp.apply, low_W64, ext_W64, BitVec.and_self]
+  rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_iff]
+
+private theorem eval_cmp_ne (x c : BitVec 64) :
+    (!CmpOp.apply .eq .W64 x c) = decide (x ≠ c) := by
+  simp only [CmpOp.apply, low_W64]
+  rw [Bool.eq_iff_iff, Bool.not_eq_true', beq_eq_false_iff_ne, decide_eq_true_iff]
+
+private theorem checkedErrorCode_none_spec {pk pkLen pf pfLen : BitVec 64}
+    (h : checkedErrorCode pk pkLen pf pfLen = none) :
+    pkLen = 40#64 ∧ pk ≠ 0#64 ∧ pfLen = 1320#64 ∧ pf ≠ 0#64 := by
+  unfold checkedErrorCode at h
+  split_ifs at h with h1 h2 h3 h4 h5 h6
+  exact ⟨Classical.not_not.mp h3, h2, Classical.not_not.mp h6, h5⟩
 
 private theorem same_region_sub [Labels] {env : Env} {S : SState} {m : MachineData}
     {r : Nat} {base : BitVec 64} {sz lo len : Nat}
@@ -90,6 +96,19 @@ theorem wordBytes_getElem_eq_byteOf (x : BitVec 64) {i : Nat} (hi : i < 8) :
     (EthXmss.Protocol.KeccakHash.wordBytes (UInt64.ofBitVec x))[i]'(by
       simp [EthXmss.Protocol.KeccakHash.wordBytes, hi]) = byteOf x i := by
   rw [byteOf_mod]; exact wordBytes_getElem x hi
+
+private theorem env_load_ret {env : Env} {off : Nat} {retAddr : Int64}
+    (hget : ∀ i < 8, env.mem0.get? (env.base 0 + BitVec.ofNat 64 (off + i)) = some (byteOf retAddr.toBitVec i)) :
+    env.load 0 off 8 = retAddr.toBitVec := by
+  unfold Env.load
+  have hmap : (List.range 8).map (fun i => (env.mem0.get? (env.base 0 + BitVec.ofNat 64 (off + i))).getD 0) =
+      (List.range 8).map (fun i => byteOf retAddr.toBitVec i) :=
+    List.map_congr_left fun i hi => by rw [List.mem_range] at hi; rw [hget i hi]; rfl
+  rw [hmap]
+  have hof := ofBytes_byteOf retAddr.toBitVec 0 8
+  simp only [Nat.zero_add, Nat.mul_zero, Nat.pow_zero, Nat.div_one,
+    Nat.mod_eq_of_lt retAddr.toBitVec.isLt] at hof
+  rw [hof]; simp
 
 private theorem retOf_of_bytesAt_retAddr {m : MachineData} {retAddr : Int64}
     (hRet : BytesAt m.dmem (rspOf m) (EthXmss.Protocol.KeccakHash.wordBytes (UInt64.ofBitVec retAddr.toBitVec))) :
@@ -160,13 +179,17 @@ private theorem shr1_iter (slot : BitVec 64) (lvl : Nat) :
       Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow,
       Nat.div_div_eq_div_mul, Nat.pow_one, Nat.pow_succ]
 
-private theorem sete_low32_eq (x : BitVec 64) :
+private theorem setne_low32_eq (x : BitVec 64) :
     BinOp.apply .merge .W8 0#64
-      (if CmpOp.apply .eq .W32 (BinOp.apply .and .W32 x x) 0#64 then 1#64 else 0#64) =
-    if low .W32 x = 0#32 then 1#64 else 0#64 := by
-  have hcond : CmpOp.apply .eq .W32 (BinOp.apply .and .W32 x x) 0#64 = decide (low .W32 x = 0#32) := by
+      (if !(CmpOp.apply .eq .W32
+        (BinOp.apply .and .W32 (UnOp.apply .trunc .W32 x) (UnOp.apply .trunc .W32 x)) 0#64)
+       then 1#64 else 0#64) =
+    if low .W32 x = 0#32 then 0#64 else 1#64 := by
+  have hcond : CmpOp.apply .eq .W32
+      (BinOp.apply .and .W32 (UnOp.apply .trunc .W32 x) (UnOp.apply .trunc .W32 x)) 0#64 =
+      decide (low .W32 x = 0#32) := by
     rw [Bool.eq_iff_iff, decide_eq_true_iff]
-    simp only [CmpOp.apply, BinOp.apply, low, ext, Width.bits, BitVec.and_self, beq_iff_eq]
+    simp only [CmpOp.apply, BinOp.apply, UnOp.apply, low, ext, Width.bits, BitVec.and_self, beq_iff_eq]
     constructor
     · intro h; apply BitVec.eq_of_toNat_eq
       have := congrArg BitVec.toNat h
@@ -207,359 +230,589 @@ private theorem ReadOnlyBuf.restrict {d : DataMem} {addr : BitVec 64} {bytes : L
     ReadOnlyBuf (restrictMemory d areas) addr bytes { initState with dmem := restrictMemory d areas } stackSize :=
   ⟨h.1.restrict ha, h.2.1, h.2.2⟩
 
+/-! ## Invalid pointer/length rejection (`verify_invalid`) -/
+
+private theorem ret_at_b13 [Host] {k : Nat} (hp : Placed VrfVerify.code k)
+    {s : MachineData} {retAddr : Int64} {code : Nat}
+    (hsp8 : (rspOf s).toNat + 8 ≤ 2 ^ 64)
+    (hRet : BytesAt s.dmem (rspOf s) (EthXmss.Protocol.KeccakHash.wordBytes (UInt64.ofBitVec retAddr.toBitVec)))
+    {m : MachineData} (hdmem : m.dmem = s.dmem)
+    (hrsp : rspOf m = rspOf s) (hrax : m.regs.get64 .rax = BitVec.ofNat 64 code)
+    (hcal : ∀ r, calleeSaved r = true → m.regs.get64 r = s.regs.get64 r) :
+    Eventually (step1 Host.exe)
+      (fun finalState =>
+        finalState.pc = retAddr ∧ rspOf finalState.data = rspOf s + 8#64 ∧
+        reg finalState.data .rax = BitVec.ofNat 64 code ∧
+        SameOutside s.dmem finalState.data.dmem (InRange (stackBelow s vrfInvalidStackSize) vrfInvalidStackSize) ∧
+        Saved s finalState.data)
+      ⟨m, Host.addrOf (k + VrfVerify.b13Offset)⟩ := by
+  let env := Env.ofMachine m [(rspOf s, 8)]
+  have hwf : env.WF := Env.wf_of ⟨⟨fun i hi => by
+    show (m.dmem.get? (rspOf s + BitVec.ofNat 64 i)).isSome = true
+    rw [hdmem, hRet i (by simp [EthXmss.Protocol.KeccakHash.wordBytes, hi])]; rfl, hsp8⟩, trivial⟩
+    (List.pairwise_singleton _ _)
+  have hm : Match env sRetOnly m :=
+    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp.trans (BitVec.add_zero _).symm, trivial⟩ trivial trivial trivial
+  refine exec_at (infix_of VrfVerify.b13_in_code (by decide) hp) vrf_b13 hwf nofun rfl hm fun st' hm' hpc' => .done _ ?_
+  have hret : env.load 0 0 8 = retAddr.toBitVec := env_load_ret fun i hi => by
+    show m.dmem.get? (rspOf s + BitVec.ofNat 64 (0 + i)) = some (byteOf retAddr.toBitVec i)
+    rw [Nat.zero_add, hdmem, ← wordBytes_getElem_eq_byteOf retAddr.toBitVec hi]
+    exact hRet i (by simp [EthXmss.Protocol.KeccakHash.wordBytes, hi])
+  have hd' : st'.data.dmem = s.dmem := (hm'.dmem_eq hwf (by decide)).trans hdmem
+  refine ⟨?_, ?_, (keep hm hm' .rax rfl rfl).trans hrax, fun p _ => by rw [hd'], ?_, fun _ h => by rw [hd']; exact h⟩
+  · simp only [PcOk] at hpc'; rw [hpc']; sym_simp; rw [hret, Int64.ofBitVec_toBitVec]
+  · exact (hm'.regs .rsp _ rfl).trans rfl
+  · intro r hr
+    cases r <;> try exact absurd hr (by decide)
+    all_goals exact (keep hm hm' _ rfl rfl).trans (hcal _ hr)
+
+private theorem ret_at_b15_inv [Host] {k : Nat} (hp : Placed VrfVerify.code k)
+    {s : MachineData} {retAddr : Int64} {code : Nat}
+    (hstk : StackOk s vrfInvalidStackSize)
+    (hRet : BytesAt s.dmem (rspOf s) (EthXmss.Protocol.KeccakHash.wordBytes (UInt64.ofBitVec retAddr.toBitVec)))
+    {m : MachineData}
+    (hrsp : rspOf m = stackBelow s 48 + BitVec.ofInt 64 (-152))
+    (hrax : m.regs.get64 .rax = BitVec.ofNat 64 code)
+    (hslots :
+      WordAt m.dmem (stackBelow s 48 + 0#64) (s.regs.get64 .rbx) ∧
+      WordAt m.dmem (stackBelow s 48 + 8#64) (s.regs.get64 .r12) ∧
+      WordAt m.dmem (stackBelow s 48 + 16#64) (s.regs.get64 .r13) ∧
+      WordAt m.dmem (stackBelow s 48 + 24#64) (s.regs.get64 .r14) ∧
+      WordAt m.dmem (stackBelow s 48 + 32#64) (s.regs.get64 .r15) ∧
+      WordAt m.dmem (stackBelow s 48 + 40#64) (s.regs.get64 .rbp))
+    (hsame : SameOutside s.dmem m.dmem (InRange (stackBelow s vrfInvalidStackSize) vrfInvalidStackSize))
+    (hkept : Kept s.dmem m.dmem) :
+    Eventually (step1 Host.exe)
+      (fun finalState =>
+        finalState.pc = retAddr ∧ rspOf finalState.data = rspOf s + 8#64 ∧
+        reg finalState.data .rax = BitVec.ofNat 64 code ∧
+        SameOutside s.dmem finalState.data.dmem (InRange (stackBelow s vrfInvalidStackSize) vrfInvalidStackSize) ∧
+        Saved s finalState.data)
+      ⟨m, Host.addrOf (k + VrfVerify.b15Offset)⟩ := by
+  let b0 := stackBelow s 48
+  have hsp48 : 48 ≤ (rspOf s).toNat := hstk.1
+  have hsp8 : (rspOf s).toNat + 8 ≤ 2 ^ 64 := hstk.2.1
+  have hb0N : b0.toNat = (rspOf s).toNat - 48 := sub_toNat hsp48
+  have hb0Nw : NoWrap b0 56 := by unfold NoWrap; omega
+  have hb0Map : Mapped m.dmem b0 56 := fun i hi => hkept _ (hstk.2.2 i hi)
+  let env := Env.ofMachine m [(b0, 56)]
+  have hwf : env.WF := Env.wf_of ⟨⟨hb0Map, hb0Nw⟩, trivial⟩ (List.pairwise_singleton _ _)
+  have hm : Match env startB15Inv m :=
+    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp, trivial⟩ trivial trivial trivial
+  have hret : env.load 0 48 8 = retAddr.toBitVec := env_load_ret fun i hi => by
+    show m.dmem.get? (b0 + BitVec.ofNat 64 (48 + i)) = some (byteOf retAddr.toBitVec i)
+    have hsb48 : stackBelow s vrfInvalidStackSize = b0 := rfl
+    rw [hsame _ (by rw [hsb48]; dsimp only [vrfInvalidStackSize]; rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)]; omega)]
+    have haddr : b0 + BitVec.ofNat 64 (48 + i) = rspOf s + BitVec.ofNat 64 i := by
+      rw [← addr_add]; congr 1; exact BitVec.sub_add_cancel _ _
+    rw [haddr, ← wordBytes_getElem_eq_byteOf retAddr.toBitVec hi]
+    exact hRet i (by simp [EthXmss.Protocol.KeccakHash.wordBytes, hi])
+  have s0 : env.load 0 0 8 = s.regs.get64 .rbx := load_of_wordAt (r := 0) hslots.1
+  have s8 : env.load 0 8 8 = s.regs.get64 .r12 := load_of_wordAt (r := 0) hslots.2.1
+  have s16 : env.load 0 16 8 = s.regs.get64 .r13 := load_of_wordAt (r := 0) hslots.2.2.1
+  have s24 : env.load 0 24 8 = s.regs.get64 .r14 := load_of_wordAt (r := 0) hslots.2.2.2.1
+  have s32 : env.load 0 32 8 = s.regs.get64 .r15 := load_of_wordAt (r := 0) hslots.2.2.2.2.1
+  have s40 : env.load 0 40 8 = s.regs.get64 .rbp := load_of_wordAt (r := 0) hslots.2.2.2.2.2
+  refine exec_at (infix_of VrfVerify.b15_in_code (by decide) hp) vrf_b15_inv hwf nofun rfl hm
+    fun st' hm' hpc' => .done _ ?_
+  have hd' : st'.data.dmem = m.dmem := hm'.dmem_eq hwf (by decide)
+  refine ⟨?_, ?_, (keep hm hm' .rax rfl rfl).trans hrax,
+    fun p hp' => by rw [hd']; exact hsame p hp', ?_, fun p hp' => by rw [hd']; exact hkept p hp'⟩
+  · simp only [PcOk] at hpc'; rw [hpc']; sym_simp; rw [hret, Int64.ofBitVec_toBitVec]
+  · refine (hm'.regs .rsp _ rfl).trans ?_
+    show b0 + BitVec.ofInt 64 56 = rspOf s + 8#64
+    rw [show BitVec.ofInt 64 56 = 48#64 + 8#64 from rfl, ← BitVec.add_assoc]
+    dsimp only [b0, stackBelow]; rw [BitVec.sub_add_cancel]
+  · intro r hr
+    cases r <;> try exact absurd hr (by decide)
+    · exact (hm'.regs .rbx _ rfl).trans (by sym_simp; exact s0)
+    · exact (hm'.regs .rbp _ rfl).trans (by sym_simp; exact s40)
+    · exact (hm'.regs .r12 _ rfl).trans (by sym_simp; exact s8)
+    · exact (hm'.regs .r13 _ rfl).trans (by sym_simp; exact s16)
+    · exact (hm'.regs .r14 _ rfl).trans (by sym_simp; exact s24)
+    · exact (hm'.regs .r15 _ rfl).trans (by sym_simp; exact s32)
+
+private theorem verify_invalid_raw [Host] {k : Nat} (hp : Placed VrfVerify.code k)
+    (s : MachineData) (retAddr : Int64) (errCode : Nat)
+    (hstk : StackOk s vrfInvalidStackSize)
+    (hRet : BytesAt s.dmem (rspOf s) (EthXmss.Protocol.KeccakHash.wordBytes (UInt64.ofBitVec retAddr.toBitVec)))
+    (hErr : checkedErrorCode (reg s .rdi) (reg s .rsi) (reg s .rcx) (reg s .r8) = some errCode) :
+    Eventually (step1 Host.exe)
+      (fun finalState =>
+        finalState.pc = retAddr ∧ rspOf finalState.data = rspOf s + 8#64 ∧
+        reg finalState.data .rax = BitVec.ofNat 64 errCode ∧
+        SameOutside s.dmem finalState.data.dmem (InRange (stackBelow s vrfInvalidStackSize) vrfInvalidStackSize) ∧
+        Saved s finalState.data)
+      ⟨s, Labels.label VrfVerify.entryLabel⟩ := by
+  have hsp48 : 48 ≤ (rspOf s).toNat := hstk.1
+  have hsp8 : (rspOf s).toNat + 8 ≤ 2 ^ 64 := hstk.2.1
+  rw [hp.label VrfVerify.entry_at]
+  -- b0: movl $3, %eax; testq %rsi, %rsi; je .LVrfVerify_3
+  refine exec_then (infix_of VrfVerify.b0_in_code (by decide) hp) vrf_b0 (Env.wf_nil _) nofun
+    (match_nil _) fun st0 hm0 hpc0 => ?_
+  have hd0 : st0.data.dmem = s.dmem := hm0.dmem_eq (Env.wf_nil _) (by decide)
+  have hkeep0 : ∀ r : Reg64, r ≠ .rax → st0.data.regs.get64 r = s.regs.get64 r := fun r hr => by
+    cases r <;> first | exact absurd rfl hr | exact keep (match_nil _) hm0 _ rfl rfl
+  have hrax0 : st0.data.regs.get64 .rax = 3#64 := hm0.regs .rax _ rfl
+  have hcal0 : ∀ r, calleeSaved r = true → st0.data.regs.get64 r = s.regs.get64 r := fun r hr =>
+    hkeep0 r (by cases r <;> simp [calleeSaved] at hr ⊢)
+  simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, eval_test_eq0] at hpc0
+  by_cases hrsi : s.regs.get64 .rsi = 0#64
+  · have hcode : errCode = 3 := by unfold checkedErrorCode at hErr; simp [EthXmss.Model.X64.reg, hrsi] at hErr; exact hErr.symm
+    subst hcode; simp only [hrsi, decide_true, ↓reduceIte] at hpc0
+    have hpc0' := hpc0.trans (hp.label VrfVerify.label_3_at)
+    have hst : st0 = ⟨st0.data, Host.addrOf (k + VrfVerify.b13Offset)⟩ := by cases st0; congr
+    rw [hst]; exact ret_at_b13 hp hsp8 hRet hd0 (hkeep0 .rsp (by decide)) hrax0 hcal0
+  · simp only [hrsi, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc0
+    -- b1: testq %rdi, %rdi; je .LVrfVerify_2
+    refine exec_at (infix_of VrfVerify.b1_in_code (by decide) hp) vrf_b1 (Env.wf_nil _) nofun
+      (by rw [hpc0, Nat.add_assoc, show VrfVerify.entryOffset + VrfVerify.b0.length = VrfVerify.b1Offset by decide])
+      (match_nil _) fun st1 hm1 hpc1 => ?_
+    have hd1 : st1.data.dmem = s.dmem := (hm1.dmem_eq (Env.wf_nil _) (by decide)).trans hd0
+    have hkeep1 : ∀ r : Reg64, r ≠ .rax → st1.data.regs.get64 r = s.regs.get64 r := fun r hr =>
+      (by cases r <;> exact keep (match_nil _) hm1 _ rfl rfl : st1.data.regs.get64 r = st0.data.regs.get64 r).trans (hkeep0 r hr)
+    have hrax1 : st1.data.regs.get64 .rax = 3#64 := (keep (match_nil _) hm1 .rax rfl rfl).trans hrax0
+    have hcal1 : ∀ r, calleeSaved r = true → st1.data.regs.get64 r = s.regs.get64 r := fun r hr =>
+      hkeep1 r (by cases r <;> simp [calleeSaved] at hr ⊢)
+    simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hkeep0 .rdi (by decide), eval_test_eq0] at hpc1
+    by_cases hrdi : s.regs.get64 .rdi = 0#64
+    · have hcode : errCode = 2 := by unfold checkedErrorCode at hErr; simp [EthXmss.Model.X64.reg, hrsi, hrdi] at hErr; exact hErr.symm
+      subst hcode; simp only [hrdi, decide_true, ↓reduceIte] at hpc1
+      have hpc1' := hpc1.trans (hp.label VrfVerify.label_2_at)
+      refine exec_at (infix_of VrfVerify.b12_in_code (by decide) hp) vrf_b12 (Env.wf_nil _) nofun hpc1'
+        (match_nil _) fun st1b hm1b hpc1b => ?_
+      have hd1b : st1b.data.dmem = s.dmem := (hm1b.dmem_eq (Env.wf_nil _) (by decide)).trans hd1
+      have hpc1b' : st1b.pc = Host.addrOf (k + VrfVerify.b13Offset) := by
+        simp only [PcOk] at hpc1b; rw [hpc1b, Nat.add_assoc, VrfVerify.b12_next]
+      have hst : st1b = ⟨st1b.data, Host.addrOf (k + VrfVerify.b13Offset)⟩ := by cases st1b; congr
+      rw [hst]
+      exact ret_at_b13 hp hsp8 hRet hd1b
+        ((keep (match_nil _) hm1b .rsp rfl rfl).trans (hkeep1 .rsp (by decide)))
+        (hm1b.regs .rax _ rfl)
+        (fun r hr => by cases r <;> first | exact absurd hr (by decide) | exact (keep (match_nil _) hm1b _ rfl rfl).trans (hcal1 _ hr))
+    · simp only [hrdi, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc1
+      -- b2: cmpq $40, %rsi; jne .LVrfVerify_3
+      refine exec_at (infix_of VrfVerify.b2_in_code (by decide) hp) vrf_b2 (Env.wf_nil _) nofun
+        (by rw [hpc1, Nat.add_assoc, VrfVerify.b1_next]) (match_nil _) fun st2 hm2 hpc2 => ?_
+      have hd2 : st2.data.dmem = s.dmem := (hm2.dmem_eq (Env.wf_nil _) (by decide)).trans hd1
+      have hkeep2 : ∀ r : Reg64, r ≠ .rax → st2.data.regs.get64 r = s.regs.get64 r := fun r hr =>
+        (by cases r <;> exact keep (match_nil _) hm2 _ rfl rfl : st2.data.regs.get64 r = st1.data.regs.get64 r).trans (hkeep1 r hr)
+      have hrax2 : st2.data.regs.get64 .rax = 3#64 := (keep (match_nil _) hm2 .rax rfl rfl).trans hrax1
+      have hcal2 : ∀ r, calleeSaved r = true → st2.data.regs.get64 r = s.regs.get64 r := fun r hr =>
+        hkeep2 r (by cases r <;> simp [calleeSaved] at hr ⊢)
+      simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hkeep1 .rsi (by decide), eval_cmp_ne] at hpc2
+      by_cases hpk40 : s.regs.get64 .rsi ≠ 40#64
+      · have hcode : errCode = 3 := by unfold checkedErrorCode at hErr; simp [EthXmss.Model.X64.reg, hrsi, hrdi, hpk40] at hErr; exact hErr.symm
+        subst hcode; simp only [decide_eq_true hpk40, ↓reduceIte] at hpc2
+        have hpc2' := hpc2.trans (hp.label VrfVerify.label_3_at)
+        have hst : st2 = ⟨st2.data, Host.addrOf (k + VrfVerify.b13Offset)⟩ := by cases st2; congr
+        rw [hst]; exact ret_at_b13 hp hsp8 hRet hd2 (hkeep2 .rsp (by decide)) hrax2 hcal2
+      · simp only [hpk40, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc2
+        -- b3: movl $5, %eax; testq %r8, %r8; je .LVrfVerify_3
+        refine exec_at (infix_of VrfVerify.b3_in_code (by decide) hp) vrf_b3 (Env.wf_nil _) nofun
+          (by rw [hpc2, Nat.add_assoc, VrfVerify.b2_next]) (match_nil _) fun st3 hm3 hpc3 => ?_
+        have hd3 : st3.data.dmem = s.dmem := (hm3.dmem_eq (Env.wf_nil _) (by decide)).trans hd2
+        have hkeep3 : ∀ r : Reg64, r ≠ .rax → st3.data.regs.get64 r = s.regs.get64 r := fun r hr =>
+          (by cases r <;> first | exact absurd rfl hr | exact keep (match_nil _) hm3 _ rfl rfl :
+            st3.data.regs.get64 r = st2.data.regs.get64 r).trans (hkeep2 r hr)
+        have hrax3 : st3.data.regs.get64 .rax = 5#64 := hm3.regs .rax _ rfl
+        have hcal3 : ∀ r, calleeSaved r = true → st3.data.regs.get64 r = s.regs.get64 r := fun r hr =>
+          hkeep3 r (by cases r <;> simp [calleeSaved] at hr ⊢)
+        simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hkeep2 .r8 (by decide), eval_test_eq0] at hpc3
+        by_cases hr8 : s.regs.get64 .r8 = 0#64
+        · have hcode : errCode = 5 := by unfold checkedErrorCode at hErr; simp [EthXmss.Model.X64.reg, hrsi, hrdi, hpk40, hr8] at hErr; exact hErr.symm
+          subst hcode; simp only [hr8, decide_true, ↓reduceIte] at hpc3
+          have hpc3' := hpc3.trans (hp.label VrfVerify.label_3_at)
+          have hst : st3 = ⟨st3.data, Host.addrOf (k + VrfVerify.b13Offset)⟩ := by cases st3; congr
+          rw [hst]; exact ret_at_b13 hp hsp8 hRet hd3 (hkeep3 .rsp (by decide)) hrax3 hcal3
+        · simp only [hr8, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc3
+          -- b4: push 6 callee-saved regs, subq $152 %rsp, mov rcx->rbx, test rcx, je .LVrfVerify_7
+          let b0 := stackBelow s 48
+          have hb0N : b0.toNat = (rspOf s).toNat - 48 := sub_toNat hsp48
+          have hb0Nw : NoWrap b0 56 := by unfold NoWrap; omega
+          let env4 := Env.ofMachine st3.data [(b0, 56)]
+          have hwf4 : env4.WF := Env.wf_of ⟨⟨fun i hi => by show (st3.data.dmem.get? _).isSome = true; rw [hd3]; exact hstk.2.2 i hi, hb0Nw⟩, trivial⟩
+            (List.pairwise_singleton _ _)
+          have hm4 : Match env4 startB4Inv st3.data :=
+            match_ofMachine ⟨rfl, trivial⟩
+              ⟨by dsimp only; rw [hkeep3 .rsp (by decide)]; show rspOf s = b0 + BitVec.ofInt 64 48
+                  rw [show BitVec.ofInt 64 48 = 48#64 from rfl]; dsimp only [b0, stackBelow]; exact (BitVec.sub_add_cancel _ _).symm, trivial⟩
+              trivial trivial trivial
+          refine exec_at (infix_of VrfVerify.b4_in_code (by decide) hp) vrf_b4_inv hwf4 nofun
+            (by rw [hpc3, Nat.add_assoc, VrfVerify.b3_next]) hm4 fun st4 hm4' hpc4 => ?_
+          have hb4_0 : env4.regions[0]? = some (b0, 56) := rfl
+          have hsame4 : SameOutside s.dmem st4.data.dmem (InRange b0 48) := fun p hp' => by
+            rw [same_region hm4' hwf4 hb4_0 (by decide) (by decide) p hp']; dsimp only [env4, Env.ofMachine]; exact hd3 ▸ rfl
+          have hkept4 : Kept s.dmem st4.data.dmem := fun p hp' =>
+            hm4'.kept hwf4 p (by dsimp only [env4, Env.ofMachine]; rw [hd3]; exact hp')
+          have hrsp4 : rspOf st4.data = b0 + BitVec.ofInt 64 (-152) := by
+            have h := hm4'.regs .rsp _ rfl
+            dsimp only [Sym.eval, env4, Env.ofMachine, Env.base] at h
+            exact h
+          have hrax4 : st4.data.regs.get64 .rax = 5#64 := (keep hm4 hm4' .rax rfl rfl).trans hrax3
+          have hr8_4 : st4.data.regs.get64 .r8 = s.regs.get64 .r8 := (keep hm4 hm4' .r8 rfl rfl).trans (hkeep3 .r8 (by decide))
+          have hslots4 :
+              WordAt st4.data.dmem (b0 + 0#64) (s.regs.get64 .rbx) ∧
+              WordAt st4.data.dmem (b0 + 8#64) (s.regs.get64 .r12) ∧
+              WordAt st4.data.dmem (b0 + 16#64) (s.regs.get64 .r13) ∧
+              WordAt st4.data.dmem (b0 + 24#64) (s.regs.get64 .r14) ∧
+              WordAt st4.data.dmem (b0 + 32#64) (s.regs.get64 .r15) ∧
+              WordAt st4.data.dmem (b0 + 40#64) (s.regs.get64 .rbp) :=
+            ⟨wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .rbx (by decide)),
+             wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r12 (by decide)),
+             wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r13 (by decide)),
+             wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r14 (by decide)),
+             wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r15 (by decide)),
+             wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .rbp (by decide))⟩
+          simp only [PcOk, SBool.eval, Sym.eval, env4, Env.ofMachine_regs, hkeep3 .rcx (by decide), eval_test_eq0] at hpc4
+          by_cases hrcx : s.regs.get64 .rcx = 0#64
+          · have hcode : errCode = 4 := by unfold checkedErrorCode at hErr; simp [EthXmss.Model.X64.reg, hrsi, hrdi, hpk40, hr8, hrcx] at hErr; exact hErr.symm
+            subst hcode; simp only [hrcx, decide_true, ↓reduceIte] at hpc4
+            have hpc4' := hpc4.trans (hp.label VrfVerify.label_7_at)
+            refine exec_at (infix_of VrfVerify.b14_in_code (by decide) hp) vrf_b14 (Env.wf_nil _) nofun hpc4'
+              (match_nil _) fun st4b hm4b hpc4b => ?_
+            have hd4b : st4b.data.dmem = st4.data.dmem := hm4b.dmem_eq (Env.wf_nil _) (by decide)
+            have hpc4b' : st4b.pc = Host.addrOf (k + VrfVerify.b15Offset) := by
+              simp only [PcOk] at hpc4b; rw [hpc4b, Nat.add_assoc, VrfVerify.b14_next]
+            have hst : st4b = ⟨st4b.data, Host.addrOf (k + VrfVerify.b15Offset)⟩ := by cases st4b; congr
+            rw [hst]
+            exact ret_at_b15_inv hp hstk hRet
+              ((keep (match_nil _) hm4b .rsp rfl rfl).trans hrsp4)
+              (hm4b.regs .rax _ rfl)
+              (by rw [hd4b]; exact hslots4)
+              (fun p hp' => by rw [hd4b]; exact hsame4 p hp')
+              (fun p hp' => by rw [hd4b]; exact hkept4 p hp')
+          · simp only [hrcx, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc4
+            -- b5: cmpq $1320, %r8; jne .LVrfVerify_12
+            have hpf1320 : s.regs.get64 .r8 ≠ 1320#64 := by
+              intro heq; unfold checkedErrorCode at hErr
+              simp [EthXmss.Model.X64.reg, hrsi, hrdi, hpk40, hrcx, heq] at hErr
+            have hcode : errCode = 5 := by
+              unfold checkedErrorCode at hErr
+              simp [EthXmss.Model.X64.reg, hrsi, hrdi, hpk40, hr8, hrcx, hpf1320] at hErr
+              exact hErr.symm
+            subst hcode
+            refine exec_at (infix_of VrfVerify.b5_in_code (by decide) hp) vrf_b5 (Env.wf_nil _) nofun
+              (by rw [hpc4, Nat.add_assoc, VrfVerify.b4_next]) (match_nil _) fun st5 hm5 hpc5 => ?_
+            have hd5 : st5.data.dmem = st4.data.dmem := hm5.dmem_eq (Env.wf_nil _) (by decide)
+            simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hr8_4, eval_cmp_ne,
+              decide_eq_true hpf1320, ↓reduceIte] at hpc5
+            have hpc5' := hpc5.trans (hp.label VrfVerify.label_12_at)
+            have hst : st5 = ⟨st5.data, Host.addrOf (k + VrfVerify.b15Offset)⟩ := by cases st5; congr
+            rw [hst]
+            exact ret_at_b15_inv hp hstk hRet
+              ((keep (match_nil _) hm5 .rsp rfl rfl).trans hrsp4)
+              ((keep (match_nil _) hm5 .rax rfl rfl).trans hrax4)
+              (by rw [hd5]; exact hslots4)
+              (fun p hp' => by rw [hd5]; exact hsame4 p hp')
+              (fun p hp' => by rw [hd5]; exact hkept4 p hp')
+
+/-- **Memory-confined invalid pointer/length rejection by x86-64 `vrf_verify`**. -/
+theorem verify_invalid : VerifyInvalid := by
+  intro host ⟨k, hp⟩ initState retAddr errCode hStack hRetAddr hErr
+  have hnoVerify : VrfVerify.code.all noZmmsDf = true := by decide +kernel
+  let areas : List (BitVec 64 × Nat) := [(stackBottom initState vrfInvalidStackSize, vrfInvalidStackSize + retAddrSize)]
+  let confinedState : MachineData := { initState with dmem := restrictMemory initState.dmem areas }
+  refine ⟨fun _ hOut => restrictMemory_outside initState.dmem hOut, ?_⟩
+  have hstkC : StackOk confinedState vrfInvalidStackSize :=
+    ⟨hStack.1, hStack.2.1, hStack.2.2.restrict (by simp [areas, stackBottom, rspOf, retAddrSize])⟩
+  have hRetC : BytesAt confinedState.dmem (rspOf confinedState)
+      (EthXmss.Protocol.KeccakHash.wordBytes (UInt64.ofBitVec retAddr.toBitVec)) := by
+    intro i hi
+    have hi8 : i < 8 := by simpa [EthXmss.Protocol.KeccakHash.wordBytes] using hi
+    have haddr : rspOf initState + BitVec.ofNat 64 i =
+        stackBottom initState vrfInvalidStackSize + BitVec.ofNat 64 (vrfInvalidStackSize + i) := by
+      simp only [stackBottom]
+      rw [BitVec.ofNat_add, ← BitVec.add_assoc, BitVec.sub_add_cancel]
+    show (restrictMemory initState.dmem areas).get? (rspOf initState + BitVec.ofNat 64 i) = _
+    rw [haddr, restrictMemory_inside initState.dmem (n := vrfInvalidStackSize + retAddrSize)
+      (by simp [areas]) (by unfold retAddrSize; omega), ← haddr]
+    exact hRetAddr i hi
+  have hL : @instLabelsOfHost (stripZmmsDfHost host) = @instLabelsOfHost host :=
+    stripZmmsDfHost_labels host
+  have hstrip := @verify_invalid_raw (stripZmmsDfHost host) k (hp.toStripZmmsDf hnoVerify)
+    confinedState retAddr errCode hstkC hRetC hErr
+  have hlifted := Eventually.lift_stripZmmsDf hstrip
+  rw [hL] at hlifted
+  exact Eventually.mono hlifted fun st ⟨⟨h1, h2, h3, h4, h5⟩, hz, hd⟩ => ⟨h1, h2, h3, h4, h5, hz, hd⟩
+
+/-! ## Valid-argument verification (`verify_valid_correct` & `verify_valid_confined`) -/
+
 variable [Host]
 
-/-- Loop invariant at `.LVrfVerify_1` (`b3`) before level `lvl < 32`. -/
+/-- Loop invariant at `.LVrfVerify_10` (`b8`) before level `lvl < 32`. -/
 private structure ClimbInv (m0 : MachineData) (k : Nat)
-    (pk : List UInt8) (proof : List UInt8) (lvl : Nat) (st : MachineState) : Prop where
-  pc : st.pc = Host.addrOf (k + VrfVerify.b3Offset)
+    (proof : List UInt8) (lvl : Nat) (st : MachineState) : Prop where
+  pc : st.pc = Host.addrOf (k + VrfVerify.b8Offset)
   lt : lvl < 32
-  rsp : st.data.regs.get64 .rsp = stackBelow m0 1544
-  rbx : st.data.regs.get64 .rbx = m0.regs.get64 .rsi >>> lvl
-  r12 : st.data.regs.get64 .r12 = BitVec.ofNat 64 (40 * lvl)
-  r13 : st.data.regs.get64 .r13 = stackBelow m0 1544 + 96#64
-  r14 : st.data.regs.get64 .r14 = stackBelow m0 1544 + 48#64
-  r15 : st.data.regs.get64 .r15 = stackBelow m0 1544 + 8#64
-  rbp : st.data.regs.get64 .rbp = m0.regs.get64 .rbp
-  cur : BytesAt st.data.dmem (stackBelow m0 1544 + 96#64)
-    (climbTo (LeanVrf.leaf (proof.take 40) (m0.regs.get64 .rsi).toNat) (m0.regs.get64 .rsi).toNat proof lvl)
-  pkCopy : BytesAt st.data.dmem (stackBelow m0 1544 + 144#64) pk
-  sibs : BytesAt st.data.dmem (stackBelow m0 1544 + 184#64) (proof.drop 40)
+  rsp : st.data.regs.get64 .rsp = stackBelow m0 200
+  rbx : st.data.regs.get64 .rbx = m0.regs.get64 .rcx
+  rbp : st.data.regs.get64 .rbp = BitVec.ofNat 64 (40 * (lvl + 1))
+  r12 : st.data.regs.get64 .r12 = stackBelow m0 200 + 48#64
+  r13 : st.data.regs.get64 .r13 = stackBelow m0 200 + 8#64
+  r14 : st.data.regs.get64 .r14 = m0.regs.get64 .rdx >>> lvl
+  r15 : st.data.regs.get64 .r15 = stackBelow m0 200 + 96#64
+  cur : BytesAt st.data.dmem (stackBelow m0 200 + 96#64)
+    (climbTo (LeanVrf.leaf (proof.take 40) (m0.regs.get64 .rdx).toNat) (m0.regs.get64 .rdx).toNat proof lvl)
+  pkPtrSlot : WordAt st.data.dmem (stackBelow m0 200 + 136#64) (m0.regs.get64 .rdi)
   savedSlots :
-    WordAt st.data.dmem (stackBelow m0 1544 + 1504#64) (m0.regs.get64 .rbx) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1512#64) (m0.regs.get64 .r12) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1520#64) (m0.regs.get64 .r13) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1528#64) (m0.regs.get64 .r14) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1536#64) (m0.regs.get64 .r15)
+    WordAt st.data.dmem (stackBelow m0 200 + 152#64) (m0.regs.get64 .rbx) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 160#64) (m0.regs.get64 .r12) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 168#64) (m0.regs.get64 .r13) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 176#64) (m0.regs.get64 .r14) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 184#64) (m0.regs.get64 .r15) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 192#64) (m0.regs.get64 .rbp)
   same : SameOutside m0.dmem st.data.dmem (InRange (stackBelow m0 vrfStackSize) vrfStackSize)
   kept : Kept m0.dmem st.data.dmem
 
-/-- State at `b5` after all 32 climb iterations. -/
+/-- State at `b10` after all 32 climb iterations. -/
 private structure AfterClimb (m0 : MachineData) (k : Nat)
-    (pk : List UInt8) (proof : List UInt8) (st : MachineState) : Prop where
-  pc : st.pc = Host.addrOf (k + VrfVerify.b5Offset)
-  rsp : st.data.regs.get64 .rsp = stackBelow m0 1544
-  rbp : st.data.regs.get64 .rbp = m0.regs.get64 .rbp
-  root : BytesAt st.data.dmem (stackBelow m0 1544 + 96#64)
-    (climbTo (LeanVrf.leaf (proof.take 40) (m0.regs.get64 .rsi).toNat) (m0.regs.get64 .rsi).toNat proof 32)
-  pkCopy : BytesAt st.data.dmem (stackBelow m0 1544 + 144#64) pk
+    (proof : List UInt8) (st : MachineState) : Prop where
+  pc : st.pc = Host.addrOf (k + VrfVerify.b10Offset)
+  rsp : st.data.regs.get64 .rsp = stackBelow m0 200
+  root : BytesAt st.data.dmem (stackBelow m0 200 + 96#64)
+    (climbTo (LeanVrf.leaf (proof.take 40) (m0.regs.get64 .rdx).toNat) (m0.regs.get64 .rdx).toNat proof 32)
+  pkPtrSlot : WordAt st.data.dmem (stackBelow m0 200 + 136#64) (m0.regs.get64 .rdi)
   savedSlots :
-    WordAt st.data.dmem (stackBelow m0 1544 + 1504#64) (m0.regs.get64 .rbx) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1512#64) (m0.regs.get64 .r12) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1520#64) (m0.regs.get64 .r13) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1528#64) (m0.regs.get64 .r14) ∧
-    WordAt st.data.dmem (stackBelow m0 1544 + 1536#64) (m0.regs.get64 .r15)
+    WordAt st.data.dmem (stackBelow m0 200 + 152#64) (m0.regs.get64 .rbx) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 160#64) (m0.regs.get64 .r12) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 168#64) (m0.regs.get64 .r13) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 176#64) (m0.regs.get64 .r14) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 184#64) (m0.regs.get64 .r15) ∧
+    WordAt st.data.dmem (stackBelow m0 200 + 192#64) (m0.regs.get64 .rbp)
   same : SameOutside m0.dmem st.data.dmem (InRange (stackBelow m0 vrfStackSize) vrfStackSize)
   kept : Kept m0.dmem st.data.dmem
 
 variable {k : Nat}
 
-/-- Phase 1: prologue (`b0a`, `b0b`), copy 1,280 sibling bytes (`memcpy`), copy 40-byte secret +
-build leaf `parts` (`b1`), leaf `shake256`, and copy leaf into `current` (`b2`), reaching `ClimbInv 0`. -/
+/-- Phase 1: `b0..b5` (valid checks + prologue), `b6` (build 3-part leaf slice + `shake256`),
+`b7` (copy leaf to `cur`, init `rbp := 40, r15 := frm + 96`), reaching `ClimbInv 0`. -/
 private theorem setup_phase (hp : Placed VrfVerify.code k)
-    (hmemcpy : Spec (Labels.label Memcpy.entryLabel) MemcpyPre MemcpyPost)
     (hshake : ∀ {m : MachineData} {parts : List (BitVec 64 × List UInt8)}, Shake256Pre parts m →
       Eventually (step1 Host.exe)
         (fun st => st.pc = retOf m ∧ rspOf st.data = rspOf m + 8#64 ∧ Shake256Post parts m st.data)
         ⟨m, Labels.label Shake256.entryLabel⟩)
     {pkBytes : Vector UInt8 pkSize} {proofBytes : Vector UInt8 proofSize}
     {m0 : MachineData} {retAddr : Int64}
-    (hpre : VerifyPre vrfStackSize .rdi .rdx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr) :
-    Eventually (step1 Host.exe) (ClimbInv m0 k pkBytes.toList proofBytes.toList 0)
+    (hValid : checkedErrorCode (reg m0 .rdi) (reg m0 .rsi) (reg m0 .rcx) (reg m0 .r8) = none)
+    (hpre : VerifyPre vrfStackSize .rdi .rcx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr) :
+    Eventually (step1 Host.exe) (ClimbInv m0 k proofBytes.toList 0)
       ⟨m0, Labels.label VrfVerify.entryLabel⟩ := by
+  obtain ⟨hrsi40, hrdiNe, hr8_1320, hrcxNe⟩ := checkedErrorCode_none_spec hValid
+  dsimp only [EthXmss.Model.X64.reg] at hrsi40 hrdiNe hr8_1320 hrcxNe
+  have hrsiNe : m0.regs.get64 .rsi ≠ 0#64 := by rw [hrsi40]; decide
+  have hr8Ne : m0.regs.get64 .r8 ≠ 0#64 := by rw [hr8_1320]; decide
   obtain ⟨hstk, -, ⟨hldB, hldNw, hldAp⟩, ⟨hrcB, hrcNw, hrcAp⟩,
-          ⟨hpkB, hpkNw, hpkAp⟩, ⟨hpfB, hpfNw, hpfAp⟩, hgot⟩ := id hpre
-  dsimp only [EthXmss.Model.X64.reg] at hpkB hpkNw hpkAp hpfB hpfNw hpfAp
-  have hpkLen : pkBytes.toList.length = 40 := pkBytes.length_toList
+          _, ⟨hpfB, hpfNw, hpfAp⟩, hgot⟩ := id hpre
+  dsimp only [EthXmss.Model.X64.reg] at hpfB hpfNw hpfAp
   have hpfLen : proofBytes.toList.length = 1320 := proofBytes.length_toList
   have hldLen : leafDomainBytes.length = 8 := by decide
   have hrcLen : roundConstsBytes.length = 192 := roundConstsBytes_length
-  rw [hpkLen] at hpkNw hpkAp
   rw [hpfLen] at hpfNw hpfAp
   rw [hldLen] at hldNw hldAp
   rw [hrcLen] at hrcNw hrcAp
-  dsimp only [vrfStackSize, retAddrSize, stackBottom] at hstk hldAp hrcAp hpkAp hpfAp hgot
-  have hsp2560 : 2560 ≤ (rspOf m0).toNat := hstk.1
+  dsimp only [vrfStackSize, retAddrSize, stackBottom] at hstk hldAp hrcAp hpfAp hgot
+  have hsp912 : 912 ≤ (rspOf m0).toNat := hstk.1
   have hsp8 : (rspOf m0).toNat + 8 ≤ 2 ^ 64 := hstk.2.1
-  have hspLt : (rspOf m0).toNat < 2 ^ 64 := (rspOf m0).isLt
   let pkPtr := m0.regs.get64 .rdi
-  let slot := m0.regs.get64 .rsi
-  let pfPtr := m0.regs.get64 .rdx
+  let slot := m0.regs.get64 .rdx
+  let pfPtr := m0.regs.get64 .rcx
   let sb := stackBelow m0 vrfStackSize
-  let b0 := stackBelow m0 1552
-  let frm := stackBelow m0 1544
-  have hspSb : (rspOf m0).toNat = sb.toNat + 2560 := by
-    have := sub_toNat hsp2560; change sb.toNat = _ at this; omega
-  have hb0N : b0.toNat = sb.toNat + 1008 := by
-    have := sub_toNat (a := rspOf m0) (n := 1552) (by omega); change b0.toNat = _ at this; omega
-  have hfrmN : frm.toNat = sb.toNat + 1016 := by
-    have := sub_toNat (a := rspOf m0) (n := 1544) (by omega); change frm.toNat = _ at this; omega
-  have hsbLt : sb.toNat + 2568 ≤ 2 ^ 64 := by omega
-  have hb0Nw : NoWrap b0 1560 := by unfold NoWrap; omega
-  have hsbNw2560 : NoWrap sb 2560 := by unfold NoWrap; omega
+  let b0 := stackBelow m0 208
+  let frm := stackBelow m0 200
+  have hspSb : (rspOf m0).toNat = sb.toNat + 912 := by
+    have := sub_toNat hsp912; change sb.toNat = _ at this; omega
+  have hb0N : b0.toNat = sb.toNat + 704 := by
+    have := sub_toNat (a := rspOf m0) (n := 208) (by omega); change b0.toNat = _ at this; omega
+  have hfrmN : frm.toNat = sb.toNat + 712 := by
+    have := sub_toNat (a := rspOf m0) (n := 200) (by omega); change frm.toNat = _ at this; omega
+  have hsbLt : sb.toNat + 920 ≤ 2 ^ 64 := by omega
+  have hb0Nw : NoWrap b0 216 := by unfold NoWrap; omega
+  have hsbNw912 : NoWrap sb 912 := by unfold NoWrap; omega
   have hb0Add8 : b0 + 8#64 = frm := by
     apply BitVec.eq_of_toNat_eq; rw [add_toNat (by omega)]; omega
-  have hb0Map0 : Mapped m0.dmem b0 1560 := fun i hi => by
-    have := hstk.2.2 (1008 + i) (by show 1008 + i < 2560 + 8; omega)
-    rwa [show rspOf m0 - BitVec.ofNat 64 2560 + BitVec.ofNat 64 (1008 + i) = b0 + BitVec.ofNat 64 i by
+  have hb0Map0 : Mapped m0.dmem b0 216 := fun i hi => by
+    have := hstk.2.2 (704 + i) (by show 704 + i < 912 + 8; omega)
+    rwa [show rspOf m0 - BitVec.ofNat 64 912 + BitVec.ofNat 64 (704 + i) = b0 + BitVec.ofNat 64 i by
       apply BitVec.eq_of_toNat_eq
-      change (sb + BitVec.ofNat 64 (1008 + i)).toNat = (b0 + BitVec.ofNat 64 i).toNat
+      change (sb + BitVec.ofNat 64 (704 + i)).toNat = (b0 + BitVec.ofNat 64 i).toNat
       rw [add_toNat (by omega), add_toNat (by omega)]; omega] at this
-  have hpkAp' : pkPtr.toNat + 40 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ pkPtr.toNat := hpkAp
-  have hpfAp' : pfPtr.toNat + 1320 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ pfPtr.toNat := hpfAp
-  have hldAp' : leafDomainAddr.toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ leafDomainAddr.toNat := hldAp
-  have hrcAp' : roundConstsAddr.toNat + 192 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ roundConstsAddr.toNat := hrcAp
-  have hgotApartB0 : ∀ l ∈ (["memcpy", "memset", "memcmp"] : List Label), Apart b0 1560 (gotAddr l) 8 := fun l hl => by
-    have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr l).toNat := (hgot.1 l hl).2.2.1
-    unfold Apart; omega
-  have hpkMap0 : Mapped m0.dmem pkPtr 40 := fun i hi => by
-    have := hpkB i (by rw [hpkLen]; exact hi); rw [this]; rfl
-  rw [hp.label VrfVerify.entry_at]
-  -- Step 1a: b0a (prologue + copy 40B pk to [frm+144, frm+184) + args for memcpy)
-  let env0a := Env.ofMachine m0 [(b0, 1560), (pkPtr, 40)]
-  have hwf0a : env0a.WF := Env.wf_of ⟨⟨hb0Map0, hb0Nw⟩, ⟨hpkMap0, hpkNw⟩, trivial⟩
-    (List.pairwise_pair.mpr (by dsimp only; unfold Apart; omega))
-  have hm0a : Match env0a startB0a m0 :=
-    match_ofMachine ⟨rfl, rfl, trivial⟩
-      ⟨show rspOf m0 = b0 + BitVec.ofInt 64 1552 by
-          rw [show BitVec.ofInt 64 1552 = BitVec.ofNat 64 1552 from rfl]
-          dsimp only [b0, stackBelow]; exact (BitVec.sub_add_cancel _ _).symm,
-       (BitVec.add_zero _).symm, trivial⟩ trivial trivial trivial
-  refine exec_then (infix_of b0a_in_code (by decide) hp) vrf_b0a hwf0a nofun hm0a fun st0a hm0a' hpc0a => ?_
-  have hb0a_0 : env0a.regions[0]? = some (b0, 1560) := rfl
-  have hb0a_1 : env0a.regions[1]? = some (pkPtr, 40) := rfl
-  have hsame0a : SameOutside m0.dmem st0a.data.dmem (InRange b0 1552) :=
-    same_region hm0a' hwf0a hb0a_0 (by decide) (by decide)
-  have hsame0aS : SameOutside m0.dmem st0a.data.dmem (InRange sb 2560) := fun p hp' =>
-    hsame0a p (fun h => hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h; rw [inRange_iff hsbNw2560]; omega))
-  have hke0a : Kept m0.dmem st0a.data.dmem := hm0a'.kept hwf0a
-  have hpc0b : st0a.pc = Host.addrOf (k + (VrfVerify.entryOffset + b0a.length)) := by
-    simp only [PcOk] at hpc0a; rw [hpc0a, Nat.add_assoc]
-  have hrsp0a : st0a.data.regs.get64 .rsp = frm := (hm0a'.regs .rsp _ rfl).trans hb0Add8
-  have hrbx0a : st0a.data.regs.get64 .rbx = slot := hm0a'.regs .rbx _ rfl
-  have hr14_0a : st0a.data.regs.get64 .r14 = pfPtr := hm0a'.regs .r14 _ rfl
-  have hrbp0a : st0a.data.regs.get64 .rbp = m0.regs.get64 .rbp := hm0a'.regs .rbp _ rfl
-  have hrdi0a : st0a.data.regs.get64 .rdi = frm + 184#64 := by
-    have h' := hm0a'.regs .rdi _ rfl
-    change st0a.data.regs.get64 .rdi = b0 + BitVec.ofInt 64 192 at h'
-    rw [h', show BitVec.ofInt 64 192 = BitVec.ofNat 64 192 from rfl, ← hb0Add8, addr_add]
-  have hrsi0a : st0a.data.regs.get64 .rsi = pfPtr + 40#64 := by
-    have h' := hm0a'.regs .rsi _ rfl
-    change st0a.data.regs.get64 .rsi = BinOp.apply .add .W64 pfPtr 40#64 at h'
-    simpa [BinOp.apply, low_W64, ext_W64] using h'
-  have hrdx0a : st0a.data.regs.get64 .rdx = 1280#64 := hm0a'.regs .rdx _ rfl
-  have hpkCopy0a : BytesAt st0a.data.dmem (frm + 144#64) pkBytes.toList := by
-    rw [← hb0Add8, addr_add]
-    exact copy40_words hm0a' hb0a_0 hb0a_1 (by decide) hpkLen
-      (by show BytesAt m0.dmem (pkPtr + 0#64) pkBytes.toList; rwa [BitVec.add_zero])
-      (fun j hj => by interval_cases j <;> rfl)
-  have hslots0a :
-      WordAt st0a.data.dmem (frm + 1504#64) (m0.regs.get64 .rbx) ∧
-      WordAt st0a.data.dmem (frm + 1512#64) (m0.regs.get64 .r12) ∧
-      WordAt st0a.data.dmem (frm + 1520#64) (m0.regs.get64 .r13) ∧
-      WordAt st0a.data.dmem (frm + 1528#64) (m0.regs.get64 .r14) ∧
-      WordAt st0a.data.dmem (frm + 1536#64) (m0.regs.get64 .r15) := by
-    refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;>
-    · rw [← hb0Add8, addr_add]
-      exact wordAt_of_eq (wordAt_write hm0a' hb0a_0 (by decide) rfl) rfl
-  -- Step 1b: b0b (`callq *memcpy@GOTPCREL(%rip)`)
-  have hgotMc0a : ∀ i < 8, st0a.data.dmem.get? (gotAddr "memcpy" + BitVec.ofNat 64 i) =
-      m0.dmem.get? (gotAddr "memcpy" + BitVec.ofNat 64 i) := fun i hi => by
-    apply hsame0aS
-    have hnwG : (gotAddr "memcpy").toNat + 8 ≤ 2 ^ 64 := (hgot.1 "memcpy" (by simp)).2.1
-    have hapG : (gotAddr "memcpy").toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr "memcpy").toNat :=
-      (hgot.1 "memcpy" (by simp)).2.2.1
-    rw [inRange_iff hsbNw2560, add_toNat (by omega)]; omega
-  let retAddr0 := Host.addrOf (k + (VrfVerify.entryOffset + b0a.length) + b0b.length)
-  let env0b := Env.ofMachine st0a.data [(b0, 1560), (gotAddr "memcpy", 8)] (fun _ => 0) retAddr0.toBitVec
-  have hwf0b : env0b.WF := Env.wf_of ⟨⟨fun i hi => hke0a _ (hb0Map0 i hi), hb0Nw⟩,
-    ⟨fun i hi => by show (st0a.data.dmem.get? _).isSome = true; rw [hgotMc0a i hi]; exact GotAt.mapped hgot (by simp) i hi,
-     (hgot.1 "memcpy" (by simp)).2.1⟩, trivial⟩
-    (List.pairwise_pair.mpr (hgotApartB0 "memcpy" (by simp)))
-  have hm0b : Match env0b startB0b st0a.data := by
-    have hm := match_ofMachine (m := st0a.data) (regions := [(b0, 1560), (gotAddr "memcpy", 8)])
-      (vars := fun _ => 0) (ret := retAddr0.toBitVec) (sregions := [1560, 8])
-      (known := [(.rsp, .ptr 0 8)]) (labels := []) (bounds := [])
-      (aliases := [(.gotSlot "memcpy", 1, 0)])
-      ⟨rfl, rfl, trivial⟩ ⟨hrsp0a.trans hb0Add8.symm, trivial⟩
-      trivial trivial ⟨(BitVec.add_zero _).symm, trivial⟩
-    apply hm.withKnownBytes (r := 1) (off := 0) (n := 8) (v := .label "memcpy")
-    intro i hi
-    show st0a.data.dmem.get? (gotAddr "memcpy" + BitVec.ofNat 64 (0 + i)) = some (byteOf (Labels.label "memcpy").toBitVec i)
-    rw [Nat.zero_add, hgotMc0a i hi]; exact GotAt.byte hgot (l := "memcpy") (by simp) hi
-  refine exec_at (infix_of b0b_in_code (by decide) hp) vrf_b0b hwf0b (fun _ _ => rfl)
-    hpc0b hm0b fun st0b hm0b' hpc0b' => ?_
-  have hb0b_0 : env0b.regions[0]? = some (b0, 1560) := rfl
-  have hsame0b_a : SameOutside st0a.data.dmem st0b.data.dmem (InRange b0 8) :=
-    same_region hm0b' hwf0b hb0b_0 (by decide) (by decide)
-  have hsame0b : SameOutside m0.dmem st0b.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame0b_a p (fun h => hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h; rw [inRange_iff hsbNw2560]; omega)),
-        hsame0aS p hp']
-  have hke0b : Kept m0.dmem st0b.data.dmem := fun p hp' => hm0b'.kept hwf0b p (hke0a p hp')
-  have hrsp0b : rspOf st0b.data = b0 := (hm0b'.regs .rsp _ rfl).trans (BitVec.add_zero _)
-  have hrdi0b := (keep hm0b hm0b' .rdi rfl rfl).trans hrdi0a
-  have hrsi0b := (keep hm0b hm0b' .rsi rfl rfl).trans hrsi0a
-  have hrdx0b := (keep hm0b hm0b' .rdx rfl rfl).trans hrdx0a
-  have hrbx0b := (keep hm0b hm0b' .rbx rfl rfl).trans hrbx0a
-  have hr14_0b := (keep hm0b hm0b' .r14 rfl rfl).trans hr14_0a
-  have hrbp0b := (keep hm0b hm0b' .rbp rfl rfl).trans hrbp0a
-  -- Call memcpy(frm + 184, proof + 40, 1280)
   have hpfNw' : pfPtr.toNat + 1320 ≤ 2 ^ 64 := hpfNw
-  have hmcPre : MemcpyPre st0b.data := by
-    refine ⟨⟨by rw [hrsp0b]; omega, by rw [hrsp0b]; omega, fun i hi => by
-        rw [hrsp0b, BitVec.sub_zero]; exact hke0b _ (hb0Map0 i (by omega))⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · show Mapped st0b.data.dmem (st0b.data.regs.get64 .rdi) (st0b.data.regs.get64 .rdx).toNat
-      rw [hrdi0b, hrdx0b, show (1280#64).toNat = 1280 from rfl]; intro i hi
-      rw [show frm + 184#64 + BitVec.ofNat 64 i = b0 + BitVec.ofNat 64 (192 + i) by
-        rw [← hb0Add8, addr_add, addr_add]; congr 2; omega]
-      exact hke0b _ (hb0Map0 (192 + i) (by omega))
-    · show Mapped st0b.data.dmem (st0b.data.regs.get64 .rsi) (st0b.data.regs.get64 .rdx).toNat
-      rw [hrsi0b, hrdx0b, show (1280#64).toNat = 1280 from rfl]; intro i hi
-      rw [addr_add]
-      exact hke0b _ (by have := hpfB (40 + i) (by rw [hpfLen]; omega); rw [this]; rfl)
-    · show NoWrap (st0b.data.regs.get64 .rdi) (st0b.data.regs.get64 .rdx).toNat
-      rw [hrdi0b, hrdx0b, show (1280#64).toNat = 1280 from rfl]; unfold NoWrap; rw [add_toNat (by omega)]; omega
-    · show NoWrap (st0b.data.regs.get64 .rsi) (st0b.data.regs.get64 .rdx).toNat
-      rw [hrsi0b, hrdx0b, show (1280#64).toNat = 1280 from rfl]; unfold NoWrap; rw [add_toNat (by omega)]; omega
-    · show Apart (st0b.data.regs.get64 .rdi) (st0b.data.regs.get64 .rdx).toNat
-          (st0b.data.regs.get64 .rsi) (st0b.data.regs.get64 .rdx).toNat
-      rw [hrdi0b, hrsi0b, hrdx0b, show (1280#64).toNat = 1280 from rfl]; unfold Apart
-      rw [add_toNat (by omega), add_toNat (by omega)]; omega
-    · show Apart (st0b.data.regs.get64 .rdi) (st0b.data.regs.get64 .rdx).toNat (rspOf st0b.data) 8
-      rw [hrdi0b, hrdx0b, hrsp0b, show (1280#64).toNat = 1280 from rfl]; unfold Apart
-      rw [add_toNat (by omega)]; omega
-  refine call_then hpc0b' hmemcpy hmcPre fun st1 hpc1 hrsp1 hmcPost => ?_
-  obtain ⟨-, hsibs1', hsame1_0b, hsav1⟩ := hmcPost
-  dsimp only [EthXmss.Model.X64.reg] at hsibs1' hsame1_0b
-  rw [hrdi0b, hrsi0b, hrdx0b, show (1280#64).toNat = 1280 from rfl] at hsibs1'
-  rw [hrdi0b, hrdx0b, show (1280#64).toNat = 1280 from rfl] at hsame1_0b
-  have hpc1' : st1.pc = Host.addrOf (k + VrfVerify.b1Offset) := by
-    rw [hpc1, Nat.add_assoc, b0b_next]
-  have hrsp1' : st1.data.regs.get64 .rsp = frm := by
-    rw [show st1.data.regs.get64 .rsp = rspOf st1.data from rfl, hrsp1, hrsp0b, hb0Add8]
-  have hrbx1 : st1.data.regs.get64 .rbx = slot := (hsav1.1 .rbx (by decide)).trans hrbx0b
-  have hr14_1 : st1.data.regs.get64 .r14 = pfPtr := (hsav1.1 .r14 (by decide)).trans hr14_0b
-  have hrbp1 : st1.data.regs.get64 .rbp = m0.regs.get64 .rbp := (hsav1.1 .rbp (by decide)).trans hrbp0b
-  have hke1 : Kept m0.dmem st1.data.dmem := fun p hp' => hsav1.2 p (hke0b p hp')
-  have hsame1 : SameOutside m0.dmem st1.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame1_0b p (fun h => hp' (by
-      rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h
-      rw [inRange_iff hsbNw2560]; omega)), hsame0b p hp']
-  have hsibs1 : BytesAt st1.data.dmem (frm + 184#64) (proofBytes.toList.drop 40) := by
-    have hsrc : EthXmss.Model.X64.bytesOf st0b.data.dmem (pfPtr + 40#64) 1280 = proofBytes.toList.drop 40 := by
-      apply List.ext_getElem (by simp [EthXmss.Model.X64.bytesOf, hpfLen])
-      intro i hi1 hi2
-      simp only [EthXmss.Model.X64.bytesOf, List.getElem_map, List.getElem_range, List.getElem_drop]
-      have hi1280 : i < 1280 := by simpa [EthXmss.Model.X64.bytesOf] using hi1
-      rw [addr_add, hsame0b _ (by rw [inRange_iff hsbNw2560, add_toNat (by omega)]; omega),
-          hpfB (40 + i) (by rw [hpfLen]; omega), Option.getD_some]
-    rwa [hsrc] at hsibs1'
-  -- Step 2: b1 (copy 40B secret to [frm+1464, frm+1504), store slot at [frm+136], build 3-part slice at [frm+48], call shake256)
-  have hsecMap1 : Mapped st1.data.dmem pfPtr 40 := fun i hi =>
-    hke1 _ (by have := hpfB i (by rw [hpfLen]; omega); rw [this]; rfl)
-  let retAddr1 := Host.addrOf (k + VrfVerify.b1Offset + VrfVerify.b1.length)
-  let env1 := Env.ofMachine st1.data [(b0, 1560), (pfPtr, 40)] (fun _ => 0) retAddr1.toBitVec
-  have hwf1 : env1.WF := Env.wf_of ⟨⟨fun i hi => hke1 _ (hb0Map0 i hi), hb0Nw⟩,
-    ⟨hsecMap1, by dsimp only; unfold NoWrap; omega⟩, trivial⟩
-    (List.pairwise_pair.mpr (by dsimp only; unfold Apart; omega))
-  have hm1 : Match env1 startB1 st1.data :=
-    match_ofMachine ⟨rfl, rfl, trivial⟩
-      ⟨hrsp1'.trans hb0Add8.symm, hr14_1.trans (BitVec.add_zero _).symm, trivial⟩
+  have hpfAp' : pfPtr.toNat + 1320 ≤ sb.toNat ∨ sb.toNat + 920 ≤ pfPtr.toNat := hpfAp
+  have hldAp' : leafDomainAddr.toNat + 8 ≤ sb.toNat ∨ sb.toNat + 920 ≤ leafDomainAddr.toNat := hldAp
+  have hrcAp' : roundConstsAddr.toNat + 192 ≤ sb.toNat ∨ sb.toNat + 920 ≤ roundConstsAddr.toNat := hrcAp
+  rw [hp.label VrfVerify.entry_at]
+  -- Step 1: b0..b3 (valid checks before prologue)
+  refine exec_then (infix_of VrfVerify.b0_in_code (by decide) hp) vrf_b0 (Env.wf_nil _) nofun
+    (match_nil _) fun st0 hm0 hpc0 => ?_
+  have hd0 : st0.data.dmem = m0.dmem := hm0.dmem_eq (Env.wf_nil _) (by decide)
+  have hkeep0 : ∀ r : Reg64, r ≠ .rax → st0.data.regs.get64 r = m0.regs.get64 r := fun r hr => by
+    cases r <;> first | exact absurd rfl hr | exact keep (match_nil _) hm0 _ rfl rfl
+  simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, eval_test_eq0, hrsiNe, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc0
+  refine exec_at (infix_of VrfVerify.b1_in_code (by decide) hp) vrf_b1 (Env.wf_nil _) nofun
+    (by rw [hpc0, Nat.add_assoc, show VrfVerify.entryOffset + VrfVerify.b0.length = VrfVerify.b1Offset by decide])
+    (match_nil _) fun st1 hm1 hpc1 => ?_
+  have hd1 : st1.data.dmem = m0.dmem := (hm1.dmem_eq (Env.wf_nil _) (by decide)).trans hd0
+  have hkeep1 : ∀ r : Reg64, r ≠ .rax → st1.data.regs.get64 r = m0.regs.get64 r := fun r hr =>
+    (by cases r <;> exact keep (match_nil _) hm1 _ rfl rfl : st1.data.regs.get64 r = st0.data.regs.get64 r).trans (hkeep0 r hr)
+  simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hkeep0 .rdi (by decide), eval_test_eq0, hrdiNe, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc1
+  refine exec_at (infix_of VrfVerify.b2_in_code (by decide) hp) vrf_b2 (Env.wf_nil _) nofun
+    (by rw [hpc1, Nat.add_assoc, VrfVerify.b1_next]) (match_nil _) fun st2 hm2 hpc2 => ?_
+  have hd2 : st2.data.dmem = m0.dmem := (hm2.dmem_eq (Env.wf_nil _) (by decide)).trans hd1
+  have hkeep2 : ∀ r : Reg64, r ≠ .rax → st2.data.regs.get64 r = m0.regs.get64 r := fun r hr =>
+    (by cases r <;> exact keep (match_nil _) hm2 _ rfl rfl : st2.data.regs.get64 r = st1.data.regs.get64 r).trans (hkeep1 r hr)
+  simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hkeep1 .rsi (by decide), eval_cmp_ne, hrsi40, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc2
+  refine exec_at (infix_of VrfVerify.b3_in_code (by decide) hp) vrf_b3 (Env.wf_nil _) nofun
+    (by rw [hpc2, Nat.add_assoc, VrfVerify.b2_next]) (match_nil _) fun st3 hm3 hpc3 => ?_
+  have hd3 : st3.data.dmem = m0.dmem := (hm3.dmem_eq (Env.wf_nil _) (by decide)).trans hd2
+  have hkeep3 : ∀ r : Reg64, r ≠ .rax → st3.data.regs.get64 r = m0.regs.get64 r := fun r hr =>
+    (by cases r <;> first | exact absurd rfl hr | exact keep (match_nil _) hm3 _ rfl rfl :
+      st3.data.regs.get64 r = st2.data.regs.get64 r).trans (hkeep2 r hr)
+  simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hkeep2 .r8 (by decide), eval_test_eq0, hr8Ne, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc3
+  -- Step 2: b4 (push 6 regs, subq $152 %rsp, rbx := proofPtr, test rcx)
+  let env4 := Env.ofMachine st3.data [(b0, 216)]
+  have hwf4 : env4.WF := Env.wf_of ⟨⟨fun i hi => by show (st3.data.dmem.get? _).isSome = true; rw [hd3]; exact hb0Map0 i hi, hb0Nw⟩, trivial⟩
+    (List.pairwise_singleton _ _)
+  have hm4 : Match env4 startB4 st3.data :=
+    match_ofMachine ⟨rfl, trivial⟩
+      ⟨by dsimp only; rw [hkeep3 .rsp (by decide)]; show rspOf m0 = b0 + BitVec.ofInt 64 208
+          rw [show BitVec.ofInt 64 208 = 208#64 from rfl]; dsimp only [b0, stackBelow]; exact (BitVec.sub_add_cancel _ _).symm, trivial⟩
       trivial trivial trivial
-  refine exec_at (infix_of VrfVerify.b1_in_code (by decide) hp) vrf_b1 hwf1 (fun _ _ => rfl)
-    hpc1' hm1 fun st1b hm1' hpc1b => ?_
-  have hb1_0 : env1.regions[0]? = some (b0, 1560) := rfl
-  have hb1_1 : env1.regions[1]? = some (pfPtr, 40) := rfl
-  have hsame1b_1 : SameOutside st1.data.dmem st1b.data.dmem
-      (fun p => InRange b0 152 p ∨ InRange (b0 + 1472#64) 40 p) :=
-    same_region2 hm1' hwf1 hb1_0 (hi1 := 152) (lo2 := 1472) (len2 := 40) (by decide) (by decide)
-  have hsame1b : SameOutside m0.dmem st1b.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame1b_1 p (by
+  refine exec_at (infix_of VrfVerify.b4_in_code (by decide) hp) vrf_b4 hwf4 nofun
+    (by rw [hpc3, Nat.add_assoc, VrfVerify.b3_next]) hm4 fun st4 hm4' hpc4 => ?_
+  have hb4_0 : env4.regions[0]? = some (b0, 216) := rfl
+  have hsame4_3 : SameOutside st3.data.dmem st4.data.dmem (InRange (b0 + 160#64) 48) :=
+    same_region_sub hm4' hwf4 hb4_0 (lo := 160) (len := 48) (by decide) (by decide)
+  have hsame4 : SameOutside m0.dmem st4.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame4_3 p (fun h => hp' (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h; rw [inRange_iff hsbNw912]; omega)), hd3]
+  have hke4 : Kept m0.dmem st4.data.dmem := fun p hp' =>
+    hm4'.kept hwf4 p (by dsimp only [env4, Env.ofMachine]; rw [hd3]; exact hp')
+  have hrsp4 : st4.data.regs.get64 .rsp = frm := (hm4'.regs .rsp _ rfl).trans hb0Add8
+  have hrbx4 : st4.data.regs.get64 .rbx = pfPtr := (hm4'.regs .rbx _ rfl).trans (hkeep3 .rcx (by decide))
+  have hrdi4 : st4.data.regs.get64 .rdi = pkPtr := (keep hm4 hm4' .rdi rfl rfl).trans (hkeep3 .rdi (by decide))
+  have hrdx4 : st4.data.regs.get64 .rdx = slot := (keep hm4 hm4' .rdx rfl rfl).trans (hkeep3 .rdx (by decide))
+  have hr8_4 : st4.data.regs.get64 .r8 = 1320#64 := (keep hm4 hm4' .r8 rfl rfl).trans ((hkeep3 .r8 (by decide)).trans hr8_1320)
+  have hslots4 :
+      WordAt st4.data.dmem (frm + 152#64) (m0.regs.get64 .rbx) ∧
+      WordAt st4.data.dmem (frm + 160#64) (m0.regs.get64 .r12) ∧
+      WordAt st4.data.dmem (frm + 168#64) (m0.regs.get64 .r13) ∧
+      WordAt st4.data.dmem (frm + 176#64) (m0.regs.get64 .r14) ∧
+      WordAt st4.data.dmem (frm + 184#64) (m0.regs.get64 .r15) ∧
+      WordAt st4.data.dmem (frm + 192#64) (m0.regs.get64 .rbp) := by
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    · rw [← hb0Add8, addr_add]; exact wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .rbx (by decide))
+    · rw [← hb0Add8, addr_add]; exact wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r12 (by decide))
+    · rw [← hb0Add8, addr_add]; exact wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r13 (by decide))
+    · rw [← hb0Add8, addr_add]; exact wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r14 (by decide))
+    · rw [← hb0Add8, addr_add]; exact wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .r15 (by decide))
+    · rw [← hb0Add8, addr_add]; exact wordAt_of_eq (wordAt_write hm4' hb4_0 (by decide) rfl) (hkeep3 .rbp (by decide))
+  simp only [PcOk, SBool.eval, Sym.eval, env4, Env.ofMachine_regs, hkeep3 .rcx (by decide), eval_test_eq0, hrcxNe, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc4
+  -- Step 3: b5 (cmpq $1320, %r8; jne .LVrfVerify_12)
+  refine exec_at (infix_of VrfVerify.b5_in_code (by decide) hp) vrf_b5 (Env.wf_nil _) nofun
+    (by rw [hpc4, Nat.add_assoc, VrfVerify.b4_next]) (match_nil _) fun st5 hm5 hpc5 => ?_
+  have hd5 : st5.data.dmem = st4.data.dmem := hm5.dmem_eq (Env.wf_nil _) (by decide)
+  have hrsp5 : st5.data.regs.get64 .rsp = frm := (keep (match_nil _) hm5 .rsp rfl rfl).trans hrsp4
+  have hrbx5 : st5.data.regs.get64 .rbx = pfPtr := (keep (match_nil _) hm5 .rbx rfl rfl).trans hrbx4
+  have hrdi5 : st5.data.regs.get64 .rdi = pkPtr := (keep (match_nil _) hm5 .rdi rfl rfl).trans hrdi4
+  have hrdx5 : st5.data.regs.get64 .rdx = slot := (keep (match_nil _) hm5 .rdx rfl rfl).trans hrdx4
+  simp only [PcOk, SBool.eval, Sym.eval, Env.ofMachine_regs, hr8_4, eval_cmp_ne, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte] at hpc5
+  -- Step 4: b6 (save pkPtr at [frm+136], slot at [frm+144], build 3-part leaf slice at [frm+48], call shake256)
+  let retAddr6 := Host.addrOf (k + VrfVerify.b6Offset + VrfVerify.b6.length)
+  let env6 := Env.ofMachine st5.data [(b0, 216)] (fun _ => 0) retAddr6.toBitVec
+  have hwf6 : env6.WF := Env.wf_of ⟨⟨fun i hi => by show (st5.data.dmem.get? _).isSome = true; rw [hd5]; exact hke4 _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
+    (List.pairwise_singleton _ _)
+  have hm6 : Match env6 startFrm st5.data :=
+    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp5.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
+  refine exec_at (infix_of VrfVerify.b6_in_code (by decide) hp) vrf_b6 hwf6 (fun _ _ => rfl)
+    (by rw [hpc5, Nat.add_assoc, VrfVerify.b5_next]) hm6 fun st6 hm6' hpc6 => ?_
+  have hb6_0 : env6.regions[0]? = some (b0, 216) := rfl
+  have hsame6_5 : SameOutside st5.data.dmem st6.data.dmem
+      (fun p => InRange b0 104 p ∨ InRange (b0 + 144#64) 16 p) :=
+    same_region2 hm6' hwf6 hb6_0 (hi1 := 104) (lo2 := 144) (len2 := 16) (by decide) (by decide)
+  have hsame6 : SameOutside m0.dmem st6.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame6_5 p (by
       rintro (h1 | h2)
-      · exact hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h1; rw [inRange_iff hsbNw2560]; omega)
-      · exact hp' (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h2; rw [inRange_iff hsbNw2560]; omega)),
-      hsame1 p hp']
-  have hke1b : Kept m0.dmem st1b.data.dmem := fun p hp' => hm1'.kept hwf1 p (hke1 p hp')
-  have hrsp1b : rspOf st1b.data = b0 := (hm1'.regs .rsp _ rfl).trans (BitVec.add_zero _)
-  have hrbx1b := (keep hm1 hm1' .rbx rfl rfl).trans hrbx1
-  have hrbp1b := (keep hm1 hm1' .rbp rfl rfl).trans hrbp1
-  have hrdi1b : st1b.data.regs.get64 .rdi = frm + 48#64 := by
-    have h' := hm1'.regs .rdi _ rfl
-    change st1b.data.regs.get64 .rdi = b0 + BitVec.ofInt 64 56 at h'
-    rw [h', show BitVec.ofInt 64 56 = BitVec.ofNat 64 56 from rfl, ← hb0Add8, addr_add]
-  have hrsi1b : st1b.data.regs.get64 .rsi = 3#64 := hm1'.regs .rsi _ rfl
-  have hrdx1b : st1b.data.regs.get64 .rdx = frm + 8#64 := by
-    have h' := hm1'.regs .rdx _ rfl
-    change st1b.data.regs.get64 .rdx = b0 + BitVec.ofInt 64 16 at h'
-    rw [h', show BitVec.ofInt 64 16 = BitVec.ofNat 64 16 from rfl, ← hb0Add8, addr_add]
-  have hr14_1b : st1b.data.regs.get64 .r14 = frm + 48#64 := by
-    have h' := hm1'.regs .r14 _ rfl
-    change st1b.data.regs.get64 .r14 = b0 + BitVec.ofInt 64 56 at h'
-    rw [h', show BitVec.ofInt 64 56 = BitVec.ofNat 64 56 from rfl, ← hb0Add8, addr_add]
-  have hr15_1b : st1b.data.regs.get64 .r15 = frm + 8#64 := by
-    have h' := hm1'.regs .r15 _ rfl
-    change st1b.data.regs.get64 .r15 = b0 + BitVec.ofInt 64 16 at h'
-    rw [h', show BitVec.ofInt 64 16 = BitVec.ofNat 64 16 from rfl, ← hb0Add8, addr_add]
-  -- Prepare Shake256Pre for leaf: parts = [(leafDomainAddr, leafDomain), (frm+1464, secret), (frm+136, LE_64(slot))]
+      · exact hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h1; rw [inRange_iff hsbNw912]; omega)
+      · exact hp' (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h2; rw [inRange_iff hsbNw912]; omega)),
+      hd5, hsame4 p hp']
+  have hke6 : Kept m0.dmem st6.data.dmem := fun p hp' =>
+    hm6'.kept hwf6 p (by dsimp only [env6, Env.ofMachine]; rw [hd5]; exact hke4 p hp')
+  have hrsp6 : rspOf st6.data = b0 := (hm6'.regs .rsp _ rfl).trans (BitVec.add_zero _)
+  have hrbx6 : st6.data.regs.get64 .rbx = pfPtr := (keep hm6 hm6' .rbx rfl rfl).trans hrbx5
+  have hr14_6 : st6.data.regs.get64 .r14 = slot := (hm6'.regs .r14 _ rfl).trans hrdx5
+  have hrdi6 : st6.data.regs.get64 .rdi = frm + 48#64 := by
+    have h' := hm6'.regs .rdi _ rfl
+    change st6.data.regs.get64 .rdi = b0 + BitVec.ofInt 64 56 at h'
+    rw [h', show BitVec.ofInt 64 56 = 56#64 from rfl, ← hb0Add8, addr_add]
+  have hrsi6 : st6.data.regs.get64 .rsi = 3#64 := hm6'.regs .rsi _ rfl
+  have hrdx6 : st6.data.regs.get64 .rdx = frm + 8#64 := by
+    have h' := hm6'.regs .rdx _ rfl
+    change st6.data.regs.get64 .rdx = b0 + BitVec.ofInt 64 16 at h'
+    rw [h', show BitVec.ofInt 64 16 = 16#64 from rfl, ← hb0Add8, addr_add]
+  have hr12_6 : st6.data.regs.get64 .r12 = frm + 48#64 := by
+    have h' := hm6'.regs .r12 _ rfl
+    change st6.data.regs.get64 .r12 = b0 + BitVec.ofInt 64 56 at h'
+    rw [h', show BitVec.ofInt 64 56 = 56#64 from rfl, ← hb0Add8, addr_add]
+  have hr13_6 : st6.data.regs.get64 .r13 = frm + 8#64 := by
+    have h' := hm6'.regs .r13 _ rfl
+    change st6.data.regs.get64 .r13 = b0 + BitVec.ofInt 64 16 at h'
+    rw [h', show BitVec.ofInt 64 16 = 16#64 from rfl, ← hb0Add8, addr_add]
+  have hpkPtrSlot6 : WordAt st6.data.dmem (frm + 136#64) pkPtr := by
+    rw [← hb0Add8, addr_add]
+    exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) (by simpa [Sym.eval, env6] using hrdi5)
+  -- Prepare Shake256Pre for leaf: [(leafDomainAddr, leafDomain), (pfPtr, secret), (frm+144, LE_64(slot))]
   let secret := proofBytes.toList.take 40
   have hsecLen : secret.length = 40 := by simp [secret, hpfLen]
   let slotLe := LeanVrf.littleEndian 8 slot.toNat
   have hslotLeLen : slotLe.length = 8 := by simp [slotLe, LeanVrf.littleEndian]
   let leafParts : List (BitVec 64 × List UInt8) :=
-    [(leafDomainAddr, LeanVrf.leafDomain), (frm + 1464#64, secret), (frm + 136#64, slotLe)]
-  have hsecCopy1b : BytesAt st1b.data.dmem (frm + 1464#64) secret := by
-    rw [← hb0Add8, addr_add]
-    exact copy40_words hm1' hb1_0 hb1_1 (by decide) hsecLen
-      (fun i hi => by
-        rw [hsecLen] at hi
-        show st1.data.dmem.get? (pfPtr + 0#64 + BitVec.ofNat 64 i) = some secret[i]
-        rw [BitVec.add_zero, hsame1 _ (by rw [inRange_iff hsbNw2560, add_toNat (by omega)]; omega),
-            hpfB i (by rw [hpfLen]; omega)]
-        simp [secret])
-      (fun j hj => by interval_cases j <;> rfl)
-  have hslot1b : BytesAt st1b.data.dmem (frm + 136#64) slotLe := by
+    [(leafDomainAddr, LeanVrf.leafDomain), (pfPtr, secret), (frm + 144#64, slotLe)]
+  have hsec6 : BytesAt st6.data.dmem pfPtr secret := fun i hi => by
+    rw [hsecLen] at hi
+    rw [hsame6 _ (by rw [inRange_iff hsbNw912, add_toNat (by unfold NoWrap at hpfNw; omega)]; omega)]
+    have hb := hpfB i (by rw [hpfLen]; omega)
+    simpa only [secret, List.getElem_take] using hb
+  have hslot6 : BytesAt st6.data.dmem (frm + 144#64) slotLe := by
     apply bytesAt_wordAt_slot slot
     rw [← hb0Add8, addr_add]
-    exact wordAt_of_eq (wordAt_write hm1' hb1_0 (by decide) rfl) (by simpa [Sym.eval, env1] using hrbx1)
-  have hsbShk : stackBelow st1b.data shake256Stack = sb := by
+    exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) (by simpa [Sym.eval, env6] using hrdx5)
+  have hsbShk : stackBelow st6.data shake256Stack = sb := by
     apply BitVec.eq_of_toNat_eq
-    unfold stackBelow; dsimp only [shake256Stack]; rw [hrsp1b, sub_toNat (by omega)]; omega
+    unfold stackBelow; dsimp only [shake256Stack]; rw [hrsp6, sub_toNat (by omega)]; omega
   have hvrfRc : vrfRcAddr = roundConstsAddr := rfl
-  have hshkPre1 : Shake256Pre leafParts st1b.data := by
+  have hshkPre1 : Shake256Pre leafParts st6.data := by
     unfold Shake256Pre; dsimp only [shake256Stack]
-    have hsbShk' : stackBelow st1b.data 1008 = sb := hsbShk
-    refine ⟨by rw [hrsi1b]; rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · refine ⟨by rw [hrsp1b]; omega, by rw [hrsp1b]; omega, fun i hi => ?_⟩
-      show (st1b.data.dmem.get? (stackBelow st1b.data 1008 + BitVec.ofNat 64 i)).isSome = true
-      rw [hsbShk']; exact hke1b _ (hstk.2.2 i (by show i < 2560 + 8; omega))
+    have hsbShk' : stackBelow st6.data 704 = sb := hsbShk
+    refine ⟨by rw [hrsi6]; rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · refine ⟨by rw [hrsp6]; omega, by rw [hrsp6]; omega, fun i hi => ?_⟩
+      show (st6.data.dmem.get? (stackBelow st6.data 704 + BitVec.ofNat 64 i)).isSome = true
+      rw [hsbShk']; exact hke6 _ (hstk.2.2 i (by show i < 912 + 8; omega))
     · rw [hvrfRc]
       refine ⟨fun i hi => ?_, hrcNw, by rw [hsbShk']; unfold Apart; omega⟩
       have hrcLen' : rcBytes.length = 192 := by rw [← roundConstsBytes_eq]; exact hrcLen
       rw [hrcLen'] at hi
-      rw [hsame1b _ (by rw [inRange_iff hsbNw2560, add_toNat (by unfold NoWrap at hrcNw; omega)]; omega)]
+      rw [hsame6 _ (by rw [inRange_iff hsbNw912, add_toNat (by unfold NoWrap at hrcNw; omega)]; omega)]
       exact (hrcB i (by rw [hrcLen]; exact hi)).trans (by simp [roundConstsBytes_eq])
     · have hgot2 := GotAt.symbols hgot (show ["memcpy", "memset"].Sublist ["memcpy", "memset", "memcmp"] by decide)
       refine GotAt.transport hgot2 (fun l hl i hi => ?_) (fun l hl => ?_) (fun _ _ _ ha => by simp at ha)
-      · apply hsame1b
+      · apply hsame6
         have hnwG : (gotAddr l).toNat + 8 ≤ 2 ^ 64 := (hgot2.1 l hl).2.1
-        have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
-        rw [inRange_iff hsbNw2560, add_toNat (by omega)]; omega
-      · have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
-        rw [show rspOf st1b.data - BitVec.ofNat 64 1008 = sb from hsbShk]; unfold Apart; omega
-    · rw [hrdx1b]; intro i hi
+        have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 920 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
+        rw [inRange_iff hsbNw912, add_toNat (by omega)]; omega
+      · have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 920 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
+        rw [show rspOf st6.data - BitVec.ofNat 64 704 = sb from hsbShk]; unfold Apart; omega
+    · rw [hrdx6]; intro i hi
       rw [show frm + 8#64 + BitVec.ofNat 64 i = b0 + BitVec.ofNat 64 (16 + i) by
         rw [← hb0Add8, addr_add, addr_add]; congr 2; omega]
-      exact hke1b _ (hb0Map0 (16 + i) (by omega))
-    · rw [hrdx1b]; unfold NoWrap; rw [add_toNat (by omega)]; omega
-    · rw [hrdx1b, hsbShk']
-      unfold Apart; rw [add_toNat (by omega)]; omega
+      exact hke6 _ (hb0Map0 (16 + i) (by omega))
+    · rw [hrdx6]; unfold NoWrap; rw [add_toNat (by omega)]; omega
+    · rw [hrdx6, hsbShk']; unfold Apart; rw [add_toNat (by omega)]; omega
     · unfold PartsOk; dsimp only [shake256Stack]
       have hlpLen : leafParts.length = 3 := rfl
       refine ⟨by rw [hlpLen]; omega, by simp [leafParts, LeanVrf.leafDomain, hsecLen, hslotLeLen],
-        by rw [hrdi1b, hlpLen]; unfold NoWrap; rw [add_toNat (by omega)]; omega,
-        by rw [hrdi1b, hlpLen, hsbShk']
-           unfold Apart; rw [add_toNat (by omega)]; omega,
-        by rw [hrdi1b, hlpLen, hrdx1b]; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega,
+        by rw [hrdi6, hlpLen]; unfold NoWrap; rw [add_toNat (by omega)]; omega,
+        by rw [hrdi6, hlpLen, hsbShk']; unfold Apart; rw [add_toNat (by omega)]; omega,
+        by rw [hrdi6, hlpLen, hrdx6]; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega,
         fun idx hidx => ?_⟩
       rw [hlpLen] at hidx
       interval_cases idx
@@ -567,136 +820,124 @@ private theorem setup_phase (hp : Placed VrfVerify.code k)
         have hldLen' : LeanVrf.leafDomain.length = 8 := by decide
         refine ⟨by rw [hldLen']; omega, ?_, ?_, ?_, by rw [hldLen']; exact hldNw,
           by rw [hldLen', hsbShk']; unfold Apart; omega,
-          by rw [hldLen', hrdx1b]; unfold Apart; rw [add_toNat (by omega)]; omega⟩
-        · rw [hrdi1b, BitVec.add_zero, ← hb0Add8, addr_add]
-          exact wordAt_of_eq (wordAt_write hm1' hb1_0 (by decide) rfl) rfl
-        · rw [hrdi1b, addr_add, ← hb0Add8, addr_add]
-          exact wordAt_of_eq (wordAt_write hm1' hb1_0 (by decide) rfl) rfl
+          by rw [hldLen', hrdx6]; unfold Apart; rw [add_toNat (by omega)]; omega⟩
+        · rw [hrdi6, BitVec.add_zero, ← hb0Add8, addr_add]
+          exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) rfl
+        · rw [hrdi6, addr_add, ← hb0Add8, addr_add]
+          exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) rfl
         · intro i hi
           rw [hldLen'] at hi
-          rw [hsame1b _ (by rw [inRange_iff hsbNw2560, add_toNat (by unfold NoWrap at hldNw; omega)]; omega)]
+          rw [hsame6 _ (by rw [inRange_iff hsbNw912, add_toNat (by unfold NoWrap at hldNw; omega)]; omega)]
           exact (hldB i (by rw [hldLen]; exact hi)).trans (by simp [leafDomainBytes_eq])
       · dsimp only [leafParts, List.getElem_cons_succ, List.getElem_cons_zero]
-        refine ⟨by rw [hsecLen]; omega, ?_, ?_, hsecCopy1b,
-          by rw [hsecLen]; unfold NoWrap; rw [add_toNat (by omega)]; omega,
-          by rw [hsecLen, hsbShk']
-             unfold Apart; rw [add_toNat (by omega)]; omega,
-          by rw [hsecLen, hrdx1b]; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega⟩
-        · rw [hrdi1b, addr_add, ← hb0Add8, addr_add]
-          exact wordAt_of_eq (wordAt_write hm1' hb1_0 (by decide) rfl) (by
-            change b0 + BitVec.ofInt 64 1472 = b0 + 8#64 + 1464#64
-            rw [show BitVec.ofInt 64 1472 = 1472#64 from rfl, addr_add])
-        · rw [hrdi1b, addr_add, ← hb0Add8, addr_add, hsecLen]
-          exact wordAt_of_eq (wordAt_write hm1' hb1_0 (by decide) rfl) rfl
+        refine ⟨by rw [hsecLen]; omega, ?_, ?_, hsec6,
+          by rw [hsecLen]; unfold NoWrap at hpfNw ⊢; omega,
+          by rw [hsecLen, hsbShk']; unfold Apart; omega,
+          by rw [hsecLen, hrdx6]; unfold Apart; rw [add_toNat (by omega)]; omega⟩
+        · rw [hrdi6, addr_add, ← hb0Add8, addr_add]
+          exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) (by simpa [Sym.eval, env6] using hrbx5)
+        · rw [hrdi6, addr_add, ← hb0Add8, addr_add, hsecLen]
+          exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) rfl
       · dsimp only [leafParts, List.getElem_cons_succ, List.getElem_cons_zero]
-        refine ⟨by rw [hslotLeLen]; omega, ?_, ?_, hslot1b,
+        refine ⟨by rw [hslotLeLen]; omega, ?_, ?_, hslot6,
           by rw [hslotLeLen]; unfold NoWrap; rw [add_toNat (by omega)]; omega,
-          by rw [hslotLeLen, hsbShk']
-             unfold Apart; rw [add_toNat (by omega)]; omega,
-          by rw [hslotLeLen, hrdx1b]; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega⟩
-        · rw [hrdi1b, addr_add, ← hb0Add8, addr_add]
-          exact wordAt_of_eq (wordAt_write hm1' hb1_0 (by decide) rfl) (by
-            change b0 + BitVec.ofInt 64 144 = b0 + 8#64 + 136#64
-            rw [show BitVec.ofInt 64 144 = 144#64 from rfl, addr_add])
-        · rw [hrdi1b, addr_add, ← hb0Add8, addr_add, hslotLeLen]
-          exact wordAt_of_eq (wordAt_write hm1' hb1_0 (by decide) rfl) rfl
-  refine call_then hpc1b (fun {m} hm => hshake hm) hshkPre1 fun st2 hpc2 hrsp2 hshkPost1 => ?_
-  obtain ⟨hleafOut, hsame2_1b, hsav2⟩ := hshkPost1
-  rw [hrdx1b] at hleafOut
-  rw [hrdx1b, hsbShk] at hsame2_1b
-  dsimp only [shake256Stack] at hsame2_1b
-  have hpc2' : st2.pc = Host.addrOf (k + VrfVerify.b2Offset) := by
-    rw [hpc2, Nat.add_assoc, VrfVerify.b1_next]
-  have hrsp2' : st2.data.regs.get64 .rsp = frm := by
-    rw [show st2.data.regs.get64 .rsp = rspOf st2.data from rfl, hrsp2, hrsp1b, hb0Add8]
-  have hrbx2 : st2.data.regs.get64 .rbx = slot := (hsav2.1 .rbx (by decide)).trans hrbx1b
-  have hr14_2 : st2.data.regs.get64 .r14 = frm + 48#64 := (hsav2.1 .r14 (by decide)).trans hr14_1b
-  have hr15_2 : st2.data.regs.get64 .r15 = frm + 8#64 := (hsav2.1 .r15 (by decide)).trans hr15_1b
-  have hrbp2 : st2.data.regs.get64 .rbp = m0.regs.get64 .rbp := (hsav2.1 .rbp (by decide)).trans hrbp1b
-  have hke2 : Kept m0.dmem st2.data.dmem := fun p hp' => hsav2.2 p (hke1b p hp')
-  have hsame2 : SameOutside m0.dmem st2.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame2_1b p (by
+          by rw [hslotLeLen, hsbShk']; unfold Apart; rw [add_toNat (by omega)]; omega,
+          by rw [hslotLeLen, hrdx6]; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega⟩
+        · rw [hrdi6, addr_add, ← hb0Add8, addr_add]
+          exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) (by
+            change b0 + BitVec.ofInt 64 152 = b0 + 8#64 + 144#64
+            rw [show BitVec.ofInt 64 152 = 152#64 from rfl, addr_add])
+        · rw [hrdi6, addr_add, ← hb0Add8, addr_add, hslotLeLen]
+          exact wordAt_of_eq (wordAt_write hm6' hb6_0 (by decide) rfl) rfl
+  refine call_then hpc6 (fun {m} hm => hshake hm) hshkPre1 fun st7 hpc7 hrsp7 hshkPost1 => ?_
+  obtain ⟨hleafOut, hsame7_6, hsav7⟩ := hshkPost1
+  rw [hrdx6] at hleafOut
+  rw [hrdx6, hsbShk] at hsame7_6
+  dsimp only [shake256Stack] at hsame7_6
+  have hpc7' : st7.pc = Host.addrOf (k + VrfVerify.b7Offset) := by
+    rw [hpc7, Nat.add_assoc, VrfVerify.b6_next]
+  have hrsp7' : st7.data.regs.get64 .rsp = frm := by
+    rw [show st7.data.regs.get64 .rsp = rspOf st7.data from rfl, hrsp7, hrsp6, hb0Add8]
+  have hrbx7 : st7.data.regs.get64 .rbx = pfPtr := (hsav7.1 .rbx (by decide)).trans hrbx6
+  have hr12_7 : st7.data.regs.get64 .r12 = frm + 48#64 := (hsav7.1 .r12 (by decide)).trans hr12_6
+  have hr13_7 : st7.data.regs.get64 .r13 = frm + 8#64 := (hsav7.1 .r13 (by decide)).trans hr13_6
+  have hr14_7 : st7.data.regs.get64 .r14 = slot := (hsav7.1 .r14 (by decide)).trans hr14_6
+  have hke7 : Kept m0.dmem st7.data.dmem := fun p hp' => hsav7.2 p (hke6 p hp')
+  have hsame7 : SameOutside m0.dmem st7.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame7_6 p (by
       rintro (h1 | h2)
-      · exact hp' (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h1; rw [inRange_iff hsbNw2560]; omega)
-      · exact hp' (by rw [inRange_iff (by omega)] at h2; rw [inRange_iff hsbNw2560]; omega)),
-      hsame1b p hp']
-  -- Step 3: b2 (copy 40B leaf from [frm+8, frm+48) to [frm+96, frm+136), r12 := 0, r13 := frm+96)
-  let env2 := Env.ofMachine st2.data [(b0, 1560)]
-  have hwf2 : env2.WF := Env.wf_of ⟨⟨fun i hi => hke2 _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
+      · exact hp' (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h1; rw [inRange_iff hsbNw912]; omega)
+      · exact hp' (by rw [inRange_iff (by omega)] at h2; rw [inRange_iff hsbNw912]; omega)),
+      hsame6 p hp']
+  -- Step 5: b7 (copy 40B leaf from [frm+8, frm+48) to [frm+96, frm+136), rbp := 40, r15 := frm+96, nopalign 16)
+  let env7 := Env.ofMachine st7.data [(b0, 216)]
+  have hwf7 : env7.WF := Env.wf_of ⟨⟨fun i hi => hke7 _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
     (List.pairwise_singleton _ _)
-  have hm2 : Match env2 startB2 st2.data :=
-    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp2'.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
-  refine exec_at (infix_of VrfVerify.b2_in_code (by decide) hp) vrf_b2 hwf2 nofun hpc2' hm2
-    fun st3 hm3' hpc3 => .done _ ?_
-  have hb2_0 : env2.regions[0]? = some (b0, 1560) := rfl
-  have hsame3_2 : SameOutside st2.data.dmem st3.data.dmem (InRange (b0 + 104#64) 40) :=
-    same_region_sub hm3' hwf2 hb2_0 (lo := 104) (len := 40) (by decide) (by decide)
-  have hsame3 : SameOutside m0.dmem st3.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame3_2 p (fun h => hp' (by
+  have hm7 : Match env7 startFrm st7.data :=
+    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp7'.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
+  refine exec_at (infix_of VrfVerify.b7_in_code (by decide) hp) vrf_b7 hwf7 nofun hpc7' hm7
+    fun st8 hm8' hpc8 => .done _ ?_
+  have hb7_0 : env7.regions[0]? = some (b0, 216) := rfl
+  have hsame8_7 : SameOutside st7.data.dmem st8.data.dmem (InRange (b0 + 104#64) 40) :=
+    same_region_sub hm8' hwf7 hb7_0 (lo := 104) (len := 40) (by decide) (by decide)
+  have hsame8 : SameOutside m0.dmem st8.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame8_7 p (fun h => hp' (by
       rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h
-      rw [inRange_iff hsbNw2560]; omega)), hsame2 p hp']
-  have hke3 : Kept m0.dmem st3.data.dmem := fun p hp' => hm3'.kept hwf2 p (hke2 p hp')
+      rw [inRange_iff hsbNw912]; omega)), hsame7 p hp']
+  have hke8 : Kept m0.dmem st8.data.dmem := fun p hp' => hm8'.kept hwf7 p (hke7 p hp')
   have hleafEq : LeanVrf.shake40 (leafParts.map (·.2)).flatten = LeanVrf.leaf secret slot.toNat := by
     simp [leafParts, LeanVrf.leaf, slotLe, List.append_assoc]
   rw [hleafEq] at hleafOut
   have hleafLen : (LeanVrf.leaf secret slot.toNat).length = 40 := by
     unfold LeanVrf.leaf
     exact length_shake40_short (by simp [LeanVrf.leafDomain, hsecLen, LeanVrf.littleEndian])
-  -- Helper: bytes in [frm + 144, frm + 1464) ∪ [frm + 1504, frm + 1544) untouched from st0a/st1 to st3!
-  have hmid3_1 : ∀ off, ((144 ≤ off ∧ off < 1464) ∨ (1504 ≤ off ∧ off < 1544)) →
-      st3.data.dmem.get? (frm + BitVec.ofNat 64 off) = st1.data.dmem.get? (frm + BitVec.ofNat 64 off) := fun off hoff => by
-    rw [hsame3_2 _ (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)]; omega),
-        hsame2_1b _ (by
-          rintro (h1 | h2)
-          · rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)] at h1; omega
-          · rw [inRange_iff (by omega), add_toNat (by omega)] at h2; omega),
-        hsame1b_1 _ (by
-          rintro (h1 | h2)
-          · rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)] at h1; omega
-          · rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)] at h2; omega)]
-  have hmid1_0a : ∀ off, ((144 ≤ off ∧ off < 184) ∨ (1504 ≤ off ∧ off < 1544)) →
-      st1.data.dmem.get? (frm + BitVec.ofNat 64 off) = st0a.data.dmem.get? (frm + BitVec.ofNat 64 off) := fun off hoff => by
-    rw [hsame1_0b _ (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)]; omega),
-        hsame0b_a _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)]; omega)]
-  have hliftSlot : ∀ {o : Nat} {v : BitVec 64}, 1504 ≤ o → o + 8 ≤ 1544 →
-      WordAt st0a.data.dmem (frm + BitVec.ofNat 64 o) v →
-      WordAt st3.data.dmem (frm + BitVec.ofNat 64 o) v := fun h1 h2 hw i hi => by
+  have hhi8_6 : ∀ off, 136 ≤ off → off < 200 →
+      st8.data.dmem.get? (frm + BitVec.ofNat 64 off) = st6.data.dmem.get? (frm + BitVec.ofNat 64 off) := fun off h1 h2 => by
+    rw [hsame8_7 _ (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)]; omega),
+        hsame7_6 _ (by
+          rintro (ha | hb)
+          · rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)] at ha; omega
+          · rw [inRange_iff (by omega), add_toNat (by omega)] at hb; omega)]
+  have hhi6_4 : ∀ off, 152 ≤ off → off < 200 →
+      st6.data.dmem.get? (frm + BitVec.ofNat 64 off) = st4.data.dmem.get? (frm + BitVec.ofNat 64 off) := fun off h1 h2 => by
+    rw [hsame6_5 _ (by
+      rintro (ha | hb)
+      · rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)] at ha; omega
+      · rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)] at hb; omega), hd5]
+  have hliftSlot : ∀ {o : Nat} {v : BitVec 64}, 152 ≤ o → o + 8 ≤ 200 →
+      WordAt st4.data.dmem (frm + BitVec.ofNat 64 o) v →
+      WordAt st8.data.dmem (frm + BitVec.ofNat 64 o) v := fun h1 h2 hw i hi => by
     simp only [List.length_map, List.length_range] at hi
-    rw [addr_add, hmid3_1 (_ + i) (.inr ⟨by omega, by omega⟩), hmid1_0a (_ + i) (.inr ⟨by omega, by omega⟩), ← addr_add]
+    rw [addr_add, hhi8_6 (_ + i) (by omega) (by omega), hhi6_4 (_ + i) (by omega) (by omega), ← addr_add]
     exact hw i (by simp [hi])
-  refine ⟨by simp only [PcOk] at hpc3; rw [hpc3, Nat.add_assoc, VrfVerify.b2_next],
-    by decide, (hm3'.regs .rsp _ rfl).trans hb0Add8,
-    by rw [(keep hm2 hm3' .rbx rfl rfl).trans hrbx2]; exact (BitVec.ushiftRight_zero _).symm,
-    hm3'.regs .r12 _ rfl,
-    by show st3.data.regs.get64 .r13 = frm + 96#64
-       have h' := hm3'.regs .r13 _ rfl
-       change st3.data.regs.get64 .r13 = b0 + BitVec.ofInt 64 104 at h'
+  refine ⟨by simp only [PcOk] at hpc8; rw [hpc8, Nat.add_assoc, VrfVerify.b7_next],
+    by decide, (hm8'.regs .rsp _ rfl).trans hb0Add8,
+    (keep hm7 hm8' .rbx rfl rfl).trans hrbx7,
+    hm8'.regs .rbp _ rfl,
+    (keep hm7 hm8' .r12 rfl rfl).trans hr12_7,
+    (keep hm7 hm8' .r13 rfl rfl).trans hr13_7,
+    by rw [(keep hm7 hm8' .r14 rfl rfl).trans hr14_7]; exact (BitVec.ushiftRight_zero _).symm,
+    by show st8.data.regs.get64 .r15 = frm + 96#64
+       have h' := hm8'.regs .r15 _ rfl
+       change st8.data.regs.get64 .r15 = b0 + BitVec.ofInt 64 104 at h'
        rw [h', show BitVec.ofInt 64 104 = 104#64 from rfl, ← hb0Add8, addr_add],
-    (keep hm2 hm3' .r14 rfl rfl).trans hr14_2,
-    (keep hm2 hm3' .r15 rfl rfl).trans hr15_2,
-    (keep hm2 hm3' .rbp rfl rfl).trans hrbp2,
-    ?_, ?_, ?_, ?_, hsame3, hke3⟩
-  · show BytesAt st3.data.dmem (frm + 96#64) (LeanVrf.leaf secret slot.toNat)
+    ?_, ?_, ?_, hsame8, hke8⟩
+  · show BytesAt st8.data.dmem (frm + 96#64) (LeanVrf.leaf secret slot.toNat)
     rw [← hb0Add8, addr_add]
-    exact copy40_words hm3' hb2_0 hb2_0 (by decide) hleafLen
+    exact copy40_words hm8' hb7_0 hb7_0 (by decide) hleafLen
       (by rwa [show b0 + 16#64 = frm + 8#64 by rw [← hb0Add8, addr_add]])
       (fun j hj => by interval_cases j <;> rfl)
-  · intro i hi
-    rw [hpkLen] at hi
-    rw [addr_add, hmid3_1 (144 + i) (.inl ⟨by omega, by omega⟩),
-        hmid1_0a (144 + i) (.inl ⟨by omega, by omega⟩), ← addr_add]
-    exact hpkCopy0a i (by rw [hpkLen]; exact hi)
-  · intro i hi
-    have hi1280 : i < 1280 := by simp [hpfLen] at hi; exact hi
-    rw [addr_add, hmid3_1 (184 + i) (.inl ⟨by omega, by omega⟩), ← addr_add]
-    exact hsibs1 i hi
-  · exact ⟨hliftSlot (by decide) (by decide) hslots0a.1,
-      hliftSlot (by decide) (by decide) hslots0a.2.1,
-      hliftSlot (by decide) (by decide) hslots0a.2.2.1,
-      hliftSlot (by decide) (by decide) hslots0a.2.2.2.1,
-      hliftSlot (by decide) (by decide) hslots0a.2.2.2.2⟩
+  · intro i hi; simp only [List.length_map, List.length_range] at hi
+    rw [addr_add, hhi8_6 (136 + i) (by omega) (by omega), ← addr_add]
+    exact hpkPtrSlot6 i (by simp [hi])
+  · exact ⟨hliftSlot (by decide) (by decide) hslots4.1,
+      hliftSlot (by decide) (by decide) hslots4.2.1,
+      hliftSlot (by decide) (by decide) hslots4.2.2.1,
+      hliftSlot (by decide) (by decide) hslots4.2.2.2.1,
+      hliftSlot (by decide) (by decide) hslots4.2.2.2.2.1,
+      hliftSlot (by decide) (by decide) hslots4.2.2.2.2.2⟩
 
-/-- Phase 2: one iteration of the 32-level Merkle climb loop (`b3`, `shake256`, `b4`). -/
+/-- Phase 2: one iteration of the 32-level Merkle climb loop (`b8`, `shake256`, `b9`). -/
 private theorem climb_step (hp : Placed VrfVerify.code k)
     (hshake : ∀ {m : MachineData} {parts : List (BitVec 64 × List UInt8)}, Shake256Pre parts m →
       Eventually (step1 Host.exe)
@@ -704,80 +945,77 @@ private theorem climb_step (hp : Placed VrfVerify.code k)
         ⟨m, Labels.label Shake256.entryLabel⟩)
     {pkBytes : Vector UInt8 pkSize} {proofBytes : Vector UInt8 proofSize}
     {m0 : MachineData} {retAddr : Int64}
-    (hpre : VerifyPre vrfStackSize .rdi .rdx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr)
+    (hpre : VerifyPre vrfStackSize .rdi .rcx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr)
     {lvl : Nat} {st : MachineState}
-    (hI : ClimbInv m0 k pkBytes.toList proofBytes.toList lvl st) :
+    (hI : ClimbInv m0 k proofBytes.toList lvl st) :
     Eventually (step1 Host.exe)
-      (fun st' => AfterClimb m0 k pkBytes.toList proofBytes.toList st' ∨
-                  ClimbInv m0 k pkBytes.toList proofBytes.toList (lvl + 1) st') st := by
-  obtain ⟨hstk, -, -, ⟨hrcB, hrcNw, hrcAp⟩, -, -, hgot⟩ := id hpre
-  have hpkLen : pkBytes.toList.length = 40 := pkBytes.length_toList
+      (fun st' => AfterClimb m0 k proofBytes.toList st' ∨
+                  ClimbInv m0 k proofBytes.toList (lvl + 1) st') st := by
+  obtain ⟨hstk, -, -, ⟨hrcB, hrcNw, hrcAp⟩, -, ⟨hpfB, hpfNw, hpfAp⟩, hgot⟩ := id hpre
+  dsimp only [EthXmss.Model.X64.reg] at hpfB hpfNw hpfAp
   have hpfLen : proofBytes.toList.length = 1320 := proofBytes.length_toList
   have hrcLen : roundConstsBytes.length = 192 := roundConstsBytes_length
+  rw [hpfLen] at hpfNw hpfAp
   rw [hrcLen] at hrcNw hrcAp
-  dsimp only [vrfStackSize, retAddrSize, stackBottom] at hstk hrcAp hgot
-  have hsp2560 : 2560 ≤ (rspOf m0).toNat := hstk.1
+  dsimp only [vrfStackSize, retAddrSize, stackBottom] at hstk hrcAp hpfAp hgot
+  have hsp912 : 912 ≤ (rspOf m0).toNat := hstk.1
   have hsp8 : (rspOf m0).toNat + 8 ≤ 2 ^ 64 := hstk.2.1
-  have hspLt : (rspOf m0).toNat < 2 ^ 64 := (rspOf m0).isLt
   have hlvlLt := hI.lt
-  let slot := m0.regs.get64 .rsi
+  let slot := m0.regs.get64 .rdx
+  let pfPtr := m0.regs.get64 .rcx
   let sb := stackBelow m0 vrfStackSize
-  let b0 := stackBelow m0 1552
-  let frm := stackBelow m0 1544
-  have hspSb : (rspOf m0).toNat = sb.toNat + 2560 := by
-    have := sub_toNat hsp2560; change sb.toNat = _ at this; omega
-  have hb0N : b0.toNat = sb.toNat + 1008 := by
-    have := sub_toNat (a := rspOf m0) (n := 1552) (by omega); change b0.toNat = _ at this; omega
-  have hfrmN : frm.toNat = sb.toNat + 1016 := by
-    have := sub_toNat (a := rspOf m0) (n := 1544) (by omega); change frm.toNat = _ at this; omega
-  have hsbLt : sb.toNat + 2568 ≤ 2 ^ 64 := by omega
-  have hb0Nw : NoWrap b0 1560 := by unfold NoWrap; omega
-  have hsbNw2560 : NoWrap sb 2560 := by unfold NoWrap; omega
+  let b0 := stackBelow m0 208
+  let frm := stackBelow m0 200
+  have hspSb : (rspOf m0).toNat = sb.toNat + 912 := by
+    have := sub_toNat hsp912; change sb.toNat = _ at this; omega
+  have hb0N : b0.toNat = sb.toNat + 704 := by
+    have := sub_toNat (a := rspOf m0) (n := 208) (by omega); change b0.toNat = _ at this; omega
+  have hfrmN : frm.toNat = sb.toNat + 712 := by
+    have := sub_toNat (a := rspOf m0) (n := 200) (by omega); change frm.toNat = _ at this; omega
+  have hsbLt : sb.toNat + 920 ≤ 2 ^ 64 := by omega
+  have hb0Nw : NoWrap b0 216 := by unfold NoWrap; omega
+  have hsbNw912 : NoWrap sb 912 := by unfold NoWrap; omega
   have hb0Add8 : b0 + 8#64 = frm := by
     apply BitVec.eq_of_toNat_eq; rw [add_toNat (by omega)]; omega
-  have hb0Map0 : Mapped m0.dmem b0 1560 := fun i hi => by
-    have := hstk.2.2 (1008 + i) (by show 1008 + i < 2560 + 8; omega)
-    rwa [show rspOf m0 - BitVec.ofNat 64 2560 + BitVec.ofNat 64 (1008 + i) = b0 + BitVec.ofNat 64 i by
+  have hb0Map0 : Mapped m0.dmem b0 216 := fun i hi => by
+    have := hstk.2.2 (704 + i) (by show 704 + i < 912 + 8; omega)
+    rwa [show rspOf m0 - BitVec.ofNat 64 912 + BitVec.ofNat 64 (704 + i) = b0 + BitVec.ofNat 64 i by
       apply BitVec.eq_of_toNat_eq
-      change (sb + BitVec.ofNat 64 (1008 + i)).toNat = (b0 + BitVec.ofNat 64 i).toNat
+      change (sb + BitVec.ofNat 64 (704 + i)).toNat = (b0 + BitVec.ofNat 64 i).toNat
       rw [add_toNat (by omega), add_toNat (by omega)]; omega] at this
-  have hrcAp' : roundConstsAddr.toNat + 192 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ roundConstsAddr.toNat := hrcAp
-  -- Step A: b3 (build 2-part slice at [frm+8, frm+40), shift rbx, add 40 to r12, call shake256)
-  let retAddr3 := Host.addrOf (k + VrfVerify.b3Offset + VrfVerify.b3.length)
-  let env3 := Env.ofMachine st.data [(b0, 1560)] (fun _ => 0) retAddr3.toBitVec
-  have hwf3 : env3.WF := Env.wf_of ⟨⟨fun i hi => hI.kept _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
+  have hpfNw' : pfPtr.toNat + 1320 ≤ 2 ^ 64 := hpfNw
+  have hpfAp' : pfPtr.toNat + 1320 ≤ sb.toNat ∨ sb.toNat + 920 ≤ pfPtr.toNat := hpfAp
+  have hrcAp' : roundConstsAddr.toNat + 192 ≤ sb.toNat ∨ sb.toNat + 920 ≤ roundConstsAddr.toNat := hrcAp
+  -- Step A: b8 (build 2-part slice at [frm+8, frm+40), zero [frm+48, frm+88), shr r14, call shake256)
+  let retAddr8 := Host.addrOf (k + VrfVerify.b8Offset + VrfVerify.b8.length)
+  let env8 := Env.ofMachine st.data [(b0, 216)] (fun _ => 0) retAddr8.toBitVec
+  have hwf8 : env8.WF := Env.wf_of ⟨⟨fun i hi => hI.kept _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
     (List.pairwise_singleton _ _)
-  have hm3 : Match env3 startB3 st.data :=
+  have hm8 : Match env8 startFrm st.data :=
     match_ofMachine ⟨rfl, trivial⟩ ⟨hI.rsp.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
-  refine exec_at (infix_of VrfVerify.b3_in_code (by decide) hp) vrf_b3 hwf3 (fun _ _ => rfl)
-    hI.pc hm3 fun st3 hm3' hpc3 => ?_
-  have hb3_0 : env3.regions[0]? = some (b0, 1560) := rfl
-  have hsame3_I : SameOutside st.data.dmem st3.data.dmem (InRange b0 96) :=
-    same_region hm3' hwf3 hb3_0 (by decide) (by decide)
-  have hsame3 : SameOutside m0.dmem st3.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame3_I p (fun h => hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h; rw [inRange_iff hsbNw2560]; omega)),
+  refine exec_at (infix_of VrfVerify.b8_in_code (by decide) hp) vrf_b8 hwf8 (fun _ _ => rfl)
+    hI.pc hm8 fun st8 hm8' hpc8 => ?_
+  have hb8_0 : env8.regions[0]? = some (b0, 216) := rfl
+  have hsame8_I : SameOutside st.data.dmem st8.data.dmem (InRange b0 96) :=
+    same_region hm8' hwf8 hb8_0 (by decide) (by decide)
+  have hsame8 : SameOutside m0.dmem st8.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame8_I p (fun h => hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h; rw [inRange_iff hsbNw912]; omega)),
         hI.same p hp']
-  have hke3 : Kept m0.dmem st3.data.dmem := fun p hp' => hm3'.kept hwf3 p (hI.kept p hp')
-  have hrsp3 : rspOf st3.data = b0 := (hm3'.regs .rsp _ rfl).trans (BitVec.add_zero _)
-  have hrdi3 : st3.data.regs.get64 .rdi = frm + 8#64 := (hm3'.regs .rdi _ rfl).trans hI.r15
-  have hrsi3 : st3.data.regs.get64 .rsi = 2#64 := hm3'.regs .rsi _ rfl
-  have hrdx3 : st3.data.regs.get64 .rdx = frm + 48#64 := (hm3'.regs .rdx _ rfl).trans hI.r14
-  have hr13_3 := (keep hm3 hm3' .r13 rfl rfl).trans hI.r13
-  have hr14_3 := (keep hm3 hm3' .r14 rfl rfl).trans hI.r14
-  have hr15_3 := (keep hm3 hm3' .r15 rfl rfl).trans hI.r15
-  have hrbp3 := (keep hm3 hm3' .rbp rfl rfl).trans hI.rbp
-  have hrbx3 : st3.data.regs.get64 .rbx = slot >>> (lvl + 1) := by
-    have h' := hm3'.regs .rbx _ rfl
-    change st3.data.regs.get64 .rbx = BinOp.apply .shr .W64 (st.data.regs.get64 .rbx) 1#64 at h'
-    rw [h', hI.rbx, shr1_iter]
-  have hr12_3 : st3.data.regs.get64 .r12 = BitVec.ofNat 64 (40 * (lvl + 1)) := by
-    have h' := hm3'.regs .r12 _ rfl
-    change st3.data.regs.get64 .r12 = BinOp.apply .add .W64 40#64 (st.data.regs.get64 .r12) at h'
-    simp only [BinOp.apply, low_W64, ext_W64] at h'
-    rw [h', hI.r12, show 40#64 + BitVec.ofNat 64 (40 * lvl) = BitVec.ofNat 64 (40 + 40 * lvl) from
-      (BitVec.ofNat_add _ _).symm]
-    congr 1; omega
-  -- Evaluate the left/right pointers for this level!
+  have hke8 : Kept m0.dmem st8.data.dmem := fun p hp' => hm8'.kept hwf8 p (hI.kept p hp')
+  have hrsp8 : rspOf st8.data = b0 := (hm8'.regs .rsp _ rfl).trans (BitVec.add_zero _)
+  have hrbx8 := (keep hm8 hm8' .rbx rfl rfl).trans hI.rbx
+  have hrbp8 := (keep hm8 hm8' .rbp rfl rfl).trans hI.rbp
+  have hr12_8 := (keep hm8 hm8' .r12 rfl rfl).trans hI.r12
+  have hr13_8 := (keep hm8 hm8' .r13 rfl rfl).trans hI.r13
+  have hr15_8 := (keep hm8 hm8' .r15 rfl rfl).trans hI.r15
+  have hr14_8 : st8.data.regs.get64 .r14 = slot >>> (lvl + 1) := by
+    have h' := hm8'.regs .r14 _ rfl
+    change st8.data.regs.get64 .r14 = BinOp.apply .shr .W64 (st.data.regs.get64 .r14) 1#64 at h'
+    rw [h', hI.r14, shr1_iter]
+  have hrdi8 : st8.data.regs.get64 .rdi = frm + 8#64 := (hm8'.regs .rdi _ rfl).trans hI.r13
+  have hrsi8 : st8.data.regs.get64 .rsi = 2#64 := hm8'.regs .rsi _ rfl
+  have hrdx8 : st8.data.regs.get64 .rdx = frm + 48#64 := (hm8'.regs .rdx _ rfl).trans hI.r12
+  -- Build 2-part list [p0, p1] for node hash
   let curB := climbTo (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat) slot.toNat proofBytes.toList lvl
   let sibB := (proofBytes.toList.drop (40 * (lvl + 1))).take 40
   have hleafLen : (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat).length = 40 := by
@@ -785,153 +1023,145 @@ private theorem climb_step (hp : Placed VrfVerify.code k)
     exact length_shake40_short (by simp [LeanVrf.leafDomain, hpfLen, LeanVrf.littleEndian])
   have hcurLen : curB.length = 40 := length_climbTo hleafLen slot.toNat proofBytes.toList hpfLen lvl (by omega)
   have hsibLen : sibB.length = 40 := by simp [sibB, hpfLen]; omega
-  let sibAddr := frm + BitVec.ofNat 64 (184 + 40 * lvl)
   let curAddr := frm + 96#64
-  have hsibExpr : BinOp.apply .add .W64 184#64
-      (BinOp.apply .add .W64 (b0 + 8#64) (st.data.regs.get64 .r12)) = sibAddr := by
-    simp only [BinOp.apply, low_W64, ext_W64, hb0Add8, hI.r12]
-    rw [BitVec.add_comm 184#64, BitVec.add_assoc, BitVec.add_comm (BitVec.ofNat 64 (40 * lvl)),
-        show 184#64 + BitVec.ofNat 64 (40 * lvl) = BitVec.ofNat 64 (184 + 40 * lvl) from (BitVec.ofNat_add _ _).symm]
-  have hbit : (CmpOp.apply .eq .W8 (BinOp.apply .and .W8 (st.data.regs.get64 .rbx) 1#64) 0#64) =
-      ((slot.toNat >>> lvl) % 2 == 0) := by
-    rw [hI.rbx, testb1_eq_bit0, BitVec.toNat_ushiftRight]
-  let isEven := ((slot.toNat >>> lvl) % 2 == 0)
+  let sibAddr := pfPtr + BitVec.ofNat 64 (40 * (lvl + 1))
+  let isEven := (slot.toNat >>> lvl) % 2 == 0
   let p0 : BitVec 64 × List UInt8 := if isEven then (curAddr, curB) else (sibAddr, sibB)
   let p1 : BitVec 64 × List UInt8 := if isEven then (sibAddr, sibB) else (curAddr, curB)
-  have hcurBytes3 : BytesAt st3.data.dmem curAddr curB := fun i hi => by
+  have hbit : CmpOp.apply .eq .W8 (BinOp.apply .and .W8 (st.data.regs.get64 .r14) 1#64) 0#64 = isEven := by
+    rw [hI.r14, testb1_eq_bit0, BitVec.toNat_ushiftRight]
+  have hsibExpr : BinOp.apply .add .W64 (st.data.regs.get64 .rbx) (st.data.regs.get64 .rbp) = sibAddr := by
+    simp only [BinOp.apply, low_W64, ext_W64, hI.rbx, hI.rbp, sibAddr]; rfl
+  have hcurBytes8 : BytesAt st8.data.dmem curAddr curB := fun i hi => by
     rw [hcurLen] at hi
-    rw [hsame3_I _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), addr_add, add_toNat (by omega)]; omega)]
+    rw [hsame8_I _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), addr_add, add_toNat (by omega)]; omega)]
     exact hI.cur i (by rw [hcurLen]; exact hi)
-  have hsibBytes3 : BytesAt st3.data.dmem sibAddr sibB := fun i hi => by
+  have hsibBytes8 : BytesAt st8.data.dmem sibAddr sibB := fun i hi => by
     rw [hsibLen] at hi
-    rw [hsame3_I _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), addr_add, add_toNat (by omega)]; omega)]
-    have h := hI.sibs (40 * lvl + i) (by simp [hpfLen]; omega)
-    rw [addr_add, show 184 + (40 * lvl + i) = 184 + 40 * lvl + i by omega, ← addr_add] at h
-    rw [h]; congr 1
-    simp [sibB, show 40 * (lvl + 1) + i = 40 + (40 * lvl + i) by omega]
-  have hsbShk : stackBelow st3.data shake256Stack = sb := by
+    rw [addr_add, hsame8 _ (by rw [inRange_iff hsbNw912, add_toNat (by unfold NoWrap at hpfNw; omega)]; omega)]
+    have h := hpfB (40 * (lvl + 1) + i) (by rw [hpfLen]; omega)
+    simpa [sibB] using h
+  have hsbShk : stackBelow st8.data shake256Stack = sb := by
     apply BitVec.eq_of_toNat_eq
-    unfold stackBelow; dsimp only [shake256Stack]; rw [hrsp3, sub_toNat (by omega)]; omega
+    unfold stackBelow; dsimp only [shake256Stack]; rw [hrsp8, sub_toNat (by omega)]; omega
   have hvrfRc : vrfRcAddr = roundConstsAddr := rfl
-  have hshkPre3 : Shake256Pre [p0, p1] st3.data := by
+  have hshkPre8 : Shake256Pre [p0, p1] st8.data := by
     unfold Shake256Pre; dsimp only [shake256Stack]
     have hp0Len : p0.2.length = 40 := by dsimp [p0]; split_ifs <;> assumption
     have hp1Len : p1.2.length = 40 := by dsimp [p1]; split_ifs <;> assumption
-    have hsbShk' : stackBelow st3.data 1008 = sb := hsbShk
-    refine ⟨by rw [hrsi3]; rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · refine ⟨by rw [hrsp3]; omega, by rw [hrsp3]; omega, fun i hi => ?_⟩
-      show (st3.data.dmem.get? (stackBelow st3.data 1008 + BitVec.ofNat 64 i)).isSome = true
-      rw [hsbShk']; exact hke3 _ (hstk.2.2 i (by show i < 2560 + 8; omega))
+    have hsbShk' : stackBelow st8.data 704 = sb := hsbShk
+    refine ⟨by rw [hrsi8]; rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · refine ⟨by rw [hrsp8]; omega, by rw [hrsp8]; omega, fun i hi => ?_⟩
+      show (st8.data.dmem.get? (stackBelow st8.data 704 + BitVec.ofNat 64 i)).isSome = true
+      rw [hsbShk']; exact hke8 _ (hstk.2.2 i (by show i < 912 + 8; omega))
     · rw [hvrfRc]
       refine ⟨fun i hi => ?_, hrcNw, by rw [hsbShk']; unfold Apart; omega⟩
       have hrcLen' : rcBytes.length = 192 := by rw [← roundConstsBytes_eq]; exact hrcLen
       rw [hrcLen'] at hi
-      rw [hsame3 _ (by rw [inRange_iff hsbNw2560, add_toNat (by unfold NoWrap at hrcNw; omega)]; omega)]
+      rw [hsame8 _ (by rw [inRange_iff hsbNw912, add_toNat (by unfold NoWrap at hrcNw; omega)]; omega)]
       exact (hrcB i (by rw [hrcLen]; exact hi)).trans (by simp [roundConstsBytes_eq])
     · have hgot2 := GotAt.symbols hgot (show ["memcpy", "memset"].Sublist ["memcpy", "memset", "memcmp"] by decide)
       refine GotAt.transport hgot2 (fun l hl i hi => ?_) (fun l hl => ?_) (fun _ _ _ ha => by simp at ha)
-      · apply hsame3
+      · apply hsame8
         have hnwG : (gotAddr l).toNat + 8 ≤ 2 ^ 64 := (hgot2.1 l hl).2.1
-        have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
-        rw [inRange_iff hsbNw2560, add_toNat (by omega)]; omega
-      · have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
-        rw [show rspOf st3.data - BitVec.ofNat 64 1008 = sb from hsbShk]; unfold Apart; omega
-    · rw [hrdx3]; intro i hi
+        have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 920 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
+        rw [inRange_iff hsbNw912, add_toNat (by omega)]; omega
+      · have hapG : (gotAddr l).toNat + 8 ≤ sb.toNat ∨ sb.toNat + 920 ≤ (gotAddr l).toNat := (hgot2.1 l hl).2.2.1
+        rw [show rspOf st8.data - BitVec.ofNat 64 704 = sb from hsbShk]; unfold Apart; omega
+    · rw [hrdx8]; intro i hi
       rw [show frm + 48#64 + BitVec.ofNat 64 i = b0 + BitVec.ofNat 64 (56 + i) by
         rw [← hb0Add8, addr_add, addr_add]; congr 2; omega]
-      exact hke3 _ (hb0Map0 (56 + i) (by omega))
-    · rw [hrdx3]; unfold NoWrap; rw [add_toNat (by omega)]; omega
-    · rw [hrdx3, hsbShk']
-      unfold Apart; rw [add_toNat (by omega)]; omega
+      exact hke8 _ (hb0Map0 (56 + i) (by omega))
+    · rw [hrdx8]; unfold NoWrap; rw [add_toNat (by omega)]; omega
+    · rw [hrdx8, hsbShk']; unfold Apart; rw [add_toNat (by omega)]; omega
     · unfold PartsOk; dsimp only [shake256Stack]
       have hpairLen : ([p0, p1] : List (BitVec 64 × List UInt8)).length = 2 := rfl
       refine ⟨by rw [hpairLen]; omega, by simp [hp0Len, hp1Len],
-        by rw [hrdi3, hpairLen]; unfold NoWrap; rw [add_toNat (by omega)]; omega,
-        by rw [hrdi3, hpairLen, hsbShk']
-           unfold Apart; rw [add_toNat (by omega)]; omega,
-        by rw [hrdi3, hpairLen, hrdx3]; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega,
+        by rw [hrdi8, hpairLen]; unfold NoWrap; rw [add_toNat (by omega)]; omega,
+        by rw [hrdi8, hpairLen, hsbShk']; unfold Apart; rw [add_toNat (by omega)]; omega,
+        by rw [hrdi8, hpairLen, hrdx8]; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega,
         fun idx hidx => ?_⟩
       rw [hpairLen] at hidx
-      have hcurOk : NoWrap curAddr 40 ∧ Apart curAddr 40 sb 1016 ∧ Apart curAddr 40 (frm + 48#64) 40 :=
+      have hcurOk : NoWrap curAddr 40 ∧ Apart curAddr 40 sb 712 ∧ Apart curAddr 40 (frm + 48#64) 40 :=
         ⟨by unfold NoWrap; rw [add_toNat (by omega)]; omega,
          by unfold Apart; rw [add_toNat (by omega)]; omega,
          by unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega⟩
-      have hsibOk : NoWrap sibAddr 40 ∧ Apart sibAddr 40 sb 1016 ∧ Apart sibAddr 40 (frm + 48#64) 40 :=
-        ⟨by unfold NoWrap; rw [add_toNat (by omega)]; omega,
-         by unfold Apart; rw [add_toNat (by omega)]; omega,
-         by unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega⟩
+      have hsibOk : NoWrap sibAddr 40 ∧ Apart sibAddr 40 sb 712 ∧ Apart sibAddr 40 (frm + 48#64) 40 :=
+        ⟨by unfold NoWrap at hpfNw ⊢; rw [add_toNat (by omega)]; omega,
+         by unfold NoWrap at hpfNw; unfold Apart; rw [add_toNat (by omega)]; omega,
+         by unfold NoWrap at hpfNw; unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega⟩
       interval_cases idx
       · dsimp only [List.getElem_cons_zero]
         refine ⟨by rw [hp0Len]; omega, ?_, ?_, ?_, ?_, ?_, ?_⟩
-        · rw [hrdi3, BitVec.add_zero, ← hb0Add8, addr_add]
-          refine wordAt_of_eq (wordAt_write hm3' hb3_0 (by decide) rfl) ?_
-          change (if CmpOp.apply .eq .W8 (BinOp.apply .and .W8 (st.data.regs.get64 .rbx) 1#64) 0#64
-                  then st.data.regs.get64 .r13
-                  else BinOp.apply .add .W64 184#64 (BinOp.apply .add .W64 (b0 + 8#64) (st.data.regs.get64 .r12))) = p0.1
-          rw [hbit, hI.r13, hsibExpr]; dsimp [p0, isEven]; split_ifs <;> rfl
-        · rw [hrdi3, addr_add, ← hb0Add8, addr_add, hp0Len]
-          exact wordAt_of_eq (wordAt_write hm3' hb3_0 (by decide) rfl) rfl
-        · dsimp [p0]; split_ifs; exact hcurBytes3; exact hsibBytes3
+        · rw [hrdi8, BitVec.add_zero, ← hb0Add8, addr_add]
+          refine wordAt_of_eq (wordAt_write hm8' hb8_0 (by decide) rfl) ?_
+          change (if CmpOp.apply .eq .W8 (BinOp.apply .and .W8 (st.data.regs.get64 .r14) 1#64) 0#64
+                  then st.data.regs.get64 .r15
+                  else BinOp.apply .add .W64 (st.data.regs.get64 .rbx) (st.data.regs.get64 .rbp)) = p0.1
+          rw [hbit, hI.r15, hsibExpr]; dsimp [p0, isEven]; split_ifs <;> rfl
+        · rw [hrdi8, addr_add, ← hb0Add8, addr_add, hp0Len]
+          exact wordAt_of_eq (wordAt_write hm8' hb8_0 (by decide) rfl) rfl
+        · dsimp [p0]; split_ifs; exact hcurBytes8; exact hsibBytes8
         · dsimp [p0]; split_ifs <;> [rw [hcurLen]; rw [hsibLen]] <;> [exact hcurOk.1; exact hsibOk.1]
         · rw [hsbShk']
           dsimp [p0]; split_ifs <;> [rw [hcurLen]; rw [hsibLen]] <;> [exact hcurOk.2.1; exact hsibOk.2.1]
-        · rw [hrdx3]
+        · rw [hrdx8]
           dsimp [p0]; split_ifs <;> [rw [hcurLen]; rw [hsibLen]] <;> [exact hcurOk.2.2; exact hsibOk.2.2]
       · dsimp only [List.getElem_cons_succ, List.getElem_cons_zero]
         refine ⟨by rw [hp1Len]; omega, ?_, ?_, ?_, ?_, ?_, ?_⟩
-        · rw [hrdi3, addr_add, ← hb0Add8, addr_add]
-          refine wordAt_of_eq (wordAt_write hm3' hb3_0 (by decide) rfl) ?_
-          change (if !(CmpOp.apply .eq .W8 (BinOp.apply .and .W8 (st.data.regs.get64 .rbx) 1#64) 0#64)
-                  then st.data.regs.get64 .r13
-                  else BinOp.apply .add .W64 184#64 (BinOp.apply .add .W64 (b0 + 8#64) (st.data.regs.get64 .r12))) = p1.1
-          rw [hbit, hI.r13, hsibExpr]; dsimp [p1, isEven]
+        · rw [hrdi8, addr_add, ← hb0Add8, addr_add]
+          refine wordAt_of_eq (wordAt_write hm8' hb8_0 (by decide) rfl) ?_
+          change (if !(CmpOp.apply .eq .W8 (BinOp.apply .and .W8 (st.data.regs.get64 .r14) 1#64) 0#64)
+                  then st.data.regs.get64 .r15
+                  else BinOp.apply .add .W64 (st.data.regs.get64 .rbx) (st.data.regs.get64 .rbp)) = p1.1
+          rw [hbit, hI.r15, hsibExpr]; dsimp [p1, isEven]
           by_cases he : ((slot.toNat >>> lvl) % 2 == 0) = true <;> simp [he]; rfl
-        · rw [hrdi3, addr_add, ← hb0Add8, addr_add, hp1Len]
-          exact wordAt_of_eq (wordAt_write hm3' hb3_0 (by decide) rfl) rfl
-        · dsimp [p1]; split_ifs; exact hsibBytes3; exact hcurBytes3
+        · rw [hrdi8, addr_add, ← hb0Add8, addr_add, hp1Len]
+          exact wordAt_of_eq (wordAt_write hm8' hb8_0 (by decide) rfl) rfl
+        · dsimp [p1]; split_ifs; exact hsibBytes8; exact hcurBytes8
         · dsimp [p1]; split_ifs <;> [rw [hsibLen]; rw [hcurLen]] <;> [exact hsibOk.1; exact hcurOk.1]
         · rw [hsbShk']
           dsimp [p1]; split_ifs <;> [rw [hsibLen]; rw [hcurLen]] <;> [exact hsibOk.2.1; exact hcurOk.2.1]
-        · rw [hrdx3]
+        · rw [hrdx8]
           dsimp [p1]; split_ifs <;> [rw [hsibLen]; rw [hcurLen]] <;> [exact hsibOk.2.2; exact hcurOk.2.2]
-  refine call_then hpc3 (fun {m} hm => hshake hm) hshkPre3 fun st4 hpc4 hrsp4 hshkPost3 => ?_
-  obtain ⟨hnodeOut, hsame4_3, hsav4⟩ := hshkPost3
-  rw [hrdx3] at hnodeOut
-  rw [hrdx3, hsbShk] at hsame4_3
-  dsimp only [shake256Stack] at hsame4_3
-  have hpc4' : st4.pc = Host.addrOf (k + VrfVerify.b4Offset) := by
-    rw [hpc4, Nat.add_assoc, VrfVerify.b3_next]
-  have hrsp4' : st4.data.regs.get64 .rsp = frm := by
-    rw [show st4.data.regs.get64 .rsp = rspOf st4.data from rfl, hrsp4, hrsp3, hb0Add8]
-  have hrbx4 : st4.data.regs.get64 .rbx = slot >>> (lvl + 1) := (hsav4.1 .rbx (by decide)).trans hrbx3
-  have hr12_4 : st4.data.regs.get64 .r12 = BitVec.ofNat 64 (40 * (lvl + 1)) := (hsav4.1 .r12 (by decide)).trans hr12_3
-  have hr13_4 : st4.data.regs.get64 .r13 = frm + 96#64 := (hsav4.1 .r13 (by decide)).trans hr13_3
-  have hr14_4 : st4.data.regs.get64 .r14 = frm + 48#64 := (hsav4.1 .r14 (by decide)).trans hr14_3
-  have hr15_4 : st4.data.regs.get64 .r15 = frm + 8#64 := (hsav4.1 .r15 (by decide)).trans hr15_3
-  have hrbp4 : st4.data.regs.get64 .rbp = m0.regs.get64 .rbp := (hsav4.1 .rbp (by decide)).trans hrbp3
-  have hke4 : Kept m0.dmem st4.data.dmem := fun p hp' => hsav4.2 p (hke3 p hp')
-  have hsame4 : SameOutside m0.dmem st4.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame4_3 p (by
+  refine call_then hpc8 (fun {m} hm => hshake hm) hshkPre8 fun st9 hpc9 hrsp9 hshkPost8 => ?_
+  obtain ⟨hnodeOut, hsame9_8, hsav9⟩ := hshkPost8
+  rw [hrdx8] at hnodeOut
+  rw [hrdx8, hsbShk] at hsame9_8
+  dsimp only [shake256Stack] at hsame9_8
+  have hpc9' : st9.pc = Host.addrOf (k + VrfVerify.b9Offset) := by
+    rw [hpc9, Nat.add_assoc, VrfVerify.b8_next]
+  have hrsp9' : st9.data.regs.get64 .rsp = frm := by
+    rw [show st9.data.regs.get64 .rsp = rspOf st9.data from rfl, hrsp9, hrsp8, hb0Add8]
+  have hrbx9 : st9.data.regs.get64 .rbx = pfPtr := (hsav9.1 .rbx (by decide)).trans hrbx8
+  have hrbp9 : st9.data.regs.get64 .rbp = BitVec.ofNat 64 (40 * (lvl + 1)) := (hsav9.1 .rbp (by decide)).trans hrbp8
+  have hr12_9 : st9.data.regs.get64 .r12 = frm + 48#64 := (hsav9.1 .r12 (by decide)).trans hr12_8
+  have hr13_9 : st9.data.regs.get64 .r13 = frm + 8#64 := (hsav9.1 .r13 (by decide)).trans hr13_8
+  have hr14_9 : st9.data.regs.get64 .r14 = slot >>> (lvl + 1) := (hsav9.1 .r14 (by decide)).trans hr14_8
+  have hr15_9 : st9.data.regs.get64 .r15 = frm + 96#64 := (hsav9.1 .r15 (by decide)).trans hr15_8
+  have hke9 : Kept m0.dmem st9.data.dmem := fun p hp' => hsav9.2 p (hke8 p hp')
+  have hsame9 : SameOutside m0.dmem st9.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame9_8 p (by
       rintro (h1 | h2)
-      · exact hp' (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h1; rw [inRange_iff hsbNw2560]; omega)
-      · exact hp' (by rw [inRange_iff (by omega)] at h2; rw [inRange_iff hsbNw2560]; omega)),
-      hsame3 p hp']
-  -- Step B: b4 (copy 40B next node from [frm+48, frm+88) to [frm+96, frm+136), cmp r12 1280, jne .LVrfVerify_1)
-  let env4 := Env.ofMachine st4.data [(b0, 1560)]
-  have hwf4 : env4.WF := Env.wf_of ⟨⟨fun i hi => hke4 _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
+      · exact hp' (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h1; rw [inRange_iff hsbNw912]; omega)
+      · exact hp' (by rw [inRange_iff (by omega)] at h2; rw [inRange_iff hsbNw912]; omega)),
+      hsame8 p hp']
+  -- Step B: b9 (copy 40B next node from [frm+48, frm+88) to [frm+96, frm+136), add $40 rbp, cmp $1320 rbp, jne .LVrfVerify_10)
+  let env9 := Env.ofMachine st9.data [(b0, 216)]
+  have hwf9 : env9.WF := Env.wf_of ⟨⟨fun i hi => hke9 _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
     (List.pairwise_singleton _ _)
-  have hm4 : Match env4 startB4 st4.data :=
-    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp4'.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
-  refine exec_at (infix_of VrfVerify.b4_in_code (by decide) hp) vrf_b4 hwf4 nofun hpc4' hm4
-    fun st5 hm5' hpc5 => ?_
-  have hb4_0 : env4.regions[0]? = some (b0, 1560) := rfl
-  have hsame5_4 : SameOutside st4.data.dmem st5.data.dmem (InRange (b0 + 104#64) 40) :=
-    same_region_sub hm5' hwf4 hb4_0 (lo := 104) (len := 40) (by decide) (by decide)
-  have hsame5 : SameOutside m0.dmem st5.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame5_4 p (fun h => hp' (by
+  have hm9 : Match env9 startFrm st9.data :=
+    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp9'.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
+  refine exec_at (infix_of VrfVerify.b9_in_code (by decide) hp) vrf_b9 hwf9 nofun hpc9' hm9
+    fun st10 hm10' hpc10 => ?_
+  have hb9_0 : env9.regions[0]? = some (b0, 216) := rfl
+  have hsame10_9 : SameOutside st9.data.dmem st10.data.dmem (InRange (b0 + 104#64) 40) :=
+    same_region_sub hm10' hwf9 hb9_0 (lo := 104) (len := 40) (by decide) (by decide)
+  have hsame10 : SameOutside m0.dmem st10.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame10_9 p (fun h => hp' (by
       rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega)] at h
-      rw [inRange_iff hsbNw2560]; omega)), hsame4 p hp']
-  have hke5 : Kept m0.dmem st5.data.dmem := fun p hp' => hm5'.kept hwf4 p (hke4 p hp')
+      rw [inRange_iff hsbNw912]; omega)), hsame9 p hp']
+  have hke10 : Kept m0.dmem st10.data.dmem := fun p hp' => hm10'.kept hwf9 p (hke9 p hp')
   have hnextEq : LeanVrf.shake40 ([p0, p1].map (·.2)).flatten =
       climbTo (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat) slot.toNat proofBytes.toList (lvl + 1) := by
     simp only [climbTo, LeanVrf.node, p0, p1, isEven, curB, sibB, List.map_cons, List.map_nil,
@@ -940,141 +1170,149 @@ private theorem climb_step (hp : Placed VrfVerify.code k)
   rw [hnextEq] at hnodeOut
   have hnextLen : (climbTo (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat) slot.toNat proofBytes.toList (lvl + 1)).length = 40 :=
     length_climbTo hleafLen slot.toNat proofBytes.toList hpfLen (lvl + 1) (by omega)
-  have hcur5 : BytesAt st5.data.dmem (frm + 96#64)
+  have hcur10 : BytesAt st10.data.dmem (frm + 96#64)
       (climbTo (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat) slot.toNat proofBytes.toList (lvl + 1)) := by
     rw [← hb0Add8, addr_add]
-    exact copy40_words hm5' hb4_0 hb4_0 (by decide) hnextLen
+    exact copy40_words hm10' hb9_0 hb9_0 (by decide) hnextLen
       (by rwa [show b0 + 56#64 = frm + 48#64 by rw [← hb0Add8, addr_add]])
       (fun j hj => by interval_cases j <;> rfl)
-  -- Bytes in [frm + 144, frm + 1544) are untouched across b3 -> shake256 -> b4!
-  have hhi5 : ∀ off, 144 ≤ off → off < 1544 →
-      st5.data.dmem.get? (frm + BitVec.ofNat 64 off) = st.data.dmem.get? (frm + BitVec.ofNat 64 off) := fun off h1 h2 => by
-    rw [hsame5_4 _ (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)]; omega),
-        hsame4_3 _ (by
+  have hhi10 : ∀ off, 136 ≤ off → off < 200 →
+      st10.data.dmem.get? (frm + BitVec.ofNat 64 off) = st.data.dmem.get? (frm + BitVec.ofNat 64 off) := fun off h1 h2 => by
+    rw [hsame10_9 _ (by rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)]; omega),
+        hsame9_8 _ (by
           rintro (ha | hb)
           · rw [inRange_iff (by rw [add_toNat (by omega)]; omega), add_toNat (by omega), add_toNat (by omega)] at ha; omega
           · rw [inRange_iff (by omega), add_toNat (by omega)] at hb; omega),
-        hsame3_I _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)]; omega)]
-  have hpk5 : BytesAt st5.data.dmem (frm + 144#64) pkBytes.toList := fun i hi => by
-    rw [hpkLen] at hi
-    rw [addr_add, hhi5 (144 + i) (by omega) (by omega), ← addr_add]
-    exact hI.pkCopy i (by rw [hpkLen]; exact hi)
-  have hsibs5 : BytesAt st5.data.dmem (frm + 184#64) (proofBytes.toList.drop 40) := fun i hi => by
-    have hi1280 : i < 1280 := by simp [hpfLen] at hi; exact hi
-    rw [addr_add, hhi5 (184 + i) (by omega) (by omega), ← addr_add]
-    exact hI.sibs i hi
-  have hliftSlot : ∀ {o : Nat} {v : BitVec 64}, 1504 ≤ o → o + 8 ≤ 1544 →
-      WordAt st.data.dmem (frm + BitVec.ofNat 64 o) v →
-      WordAt st5.data.dmem (frm + BitVec.ofNat 64 o) v := fun h1 h2 hw i hi => by
+        hsame8_I _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)]; omega)]
+  have hpkPtr10 : WordAt st10.data.dmem (frm + 136#64) (m0.regs.get64 .rdi) := fun i hi => by
     simp only [List.length_map, List.length_range] at hi
-    rw [addr_add, hhi5 (_ + i) (by omega) (by omega), ← addr_add]
+    rw [addr_add, hhi10 (136 + i) (by omega) (by omega), ← addr_add]
+    exact hI.pkPtrSlot i (by simp [hi])
+  have hliftSlot : ∀ {o : Nat} {v : BitVec 64}, 152 ≤ o → o + 8 ≤ 200 →
+      WordAt st.data.dmem (frm + BitVec.ofNat 64 o) v →
+      WordAt st10.data.dmem (frm + BitVec.ofNat 64 o) v := fun h1 h2 hw i hi => by
+    simp only [List.length_map, List.length_range] at hi
+    rw [addr_add, hhi10 (_ + i) (by omega) (by omega), ← addr_add]
     exact hw i (by simp [hi])
-  have hslots5 :
-      WordAt st5.data.dmem (frm + 1504#64) (m0.regs.get64 .rbx) ∧
-      WordAt st5.data.dmem (frm + 1512#64) (m0.regs.get64 .r12) ∧
-      WordAt st5.data.dmem (frm + 1520#64) (m0.regs.get64 .r13) ∧
-      WordAt st5.data.dmem (frm + 1528#64) (m0.regs.get64 .r14) ∧
-      WordAt st5.data.dmem (frm + 1536#64) (m0.regs.get64 .r15) :=
+  have hslots10 :
+      WordAt st10.data.dmem (frm + 152#64) (m0.regs.get64 .rbx) ∧
+      WordAt st10.data.dmem (frm + 160#64) (m0.regs.get64 .r12) ∧
+      WordAt st10.data.dmem (frm + 168#64) (m0.regs.get64 .r13) ∧
+      WordAt st10.data.dmem (frm + 176#64) (m0.regs.get64 .r14) ∧
+      WordAt st10.data.dmem (frm + 184#64) (m0.regs.get64 .r15) ∧
+      WordAt st10.data.dmem (frm + 192#64) (m0.regs.get64 .rbp) :=
     ⟨hliftSlot (by decide) (by decide) hI.savedSlots.1,
      hliftSlot (by decide) (by decide) hI.savedSlots.2.1,
      hliftSlot (by decide) (by decide) hI.savedSlots.2.2.1,
      hliftSlot (by decide) (by decide) hI.savedSlots.2.2.2.1,
-     hliftSlot (by decide) (by decide) hI.savedSlots.2.2.2.2⟩
-  have hrsp5 : st5.data.regs.get64 .rsp = frm := (hm5'.regs .rsp _ rfl).trans hb0Add8
-  have hrbx5 := (keep hm4 hm5' .rbx rfl rfl).trans hrbx4
-  have hr12_5 := (keep hm4 hm5' .r12 rfl rfl).trans hr12_4
-  have hr13_5 := (keep hm4 hm5' .r13 rfl rfl).trans hr13_4
-  have hr14_5 := (keep hm4 hm5' .r14 rfl rfl).trans hr14_4
-  have hr15_5 := (keep hm4 hm5' .r15 rfl rfl).trans hr15_4
-  have hrbp5 := (keep hm4 hm5' .rbp rfl rfl).trans hrbp4
-  have hcmp : (SBool.not (.cmp .eq .W64 (.reg .r12) (.lit 1280))).eval env4 = !decide (lvl + 1 = 32) := by
-    simp only [SBool.eval, Sym.eval, CmpOp.apply, low_W64, env4, Env.ofMachine_regs, hr12_4]
+     hliftSlot (by decide) (by decide) hI.savedSlots.2.2.2.2.1,
+     hliftSlot (by decide) (by decide) hI.savedSlots.2.2.2.2.2⟩
+  have hrsp10 : st10.data.regs.get64 .rsp = frm := (hm10'.regs .rsp _ rfl).trans hb0Add8
+  have hrbx10 := (keep hm9 hm10' .rbx rfl rfl).trans hrbx9
+  have hr12_10 := (keep hm9 hm10' .r12 rfl rfl).trans hr12_9
+  have hr13_10 := (keep hm9 hm10' .r13 rfl rfl).trans hr13_9
+  have hr14_10 := (keep hm9 hm10' .r14 rfl rfl).trans hr14_9
+  have hr15_10 := (keep hm9 hm10' .r15 rfl rfl).trans hr15_9
+  have hrbp10 : st10.data.regs.get64 .rbp = BitVec.ofNat 64 (40 * (lvl + 2)) := by
+    have h' := hm10'.regs .rbp _ rfl
+    change st10.data.regs.get64 .rbp = BinOp.apply .add .W64 40#64 (st9.data.regs.get64 .rbp) at h'
+    rw [h', hrbp9]; simp only [BinOp.apply, low_W64, ext_W64]
+    rw [show (40#64 : BitVec 64) = BitVec.ofNat 64 40 from rfl, ← BitVec.ofNat_add]
+    congr 1; omega
+  have hcmp : (SBool.not (.cmp .eq .W64 (.bin .add .W64 (.lit 40) (.reg .rbp)) (.lit 1320))).eval env9 =
+      !decide (lvl + 1 = 32) := by
+    simp only [SBool.eval, Sym.eval, CmpOp.apply, BinOp.apply, low_W64, ext_W64, env9, Env.ofMachine_regs, hrbp9]
     congr 1
     rw [Bool.eq_iff_iff, beq_iff_eq, decide_eq_true_iff]
+    rw [show (40#64 : BitVec 64) = BitVec.ofNat 64 40 from rfl, ← BitVec.ofNat_add]
     constructor
     · intro heq
       have := congrArg BitVec.toNat heq
-      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), show (1280#64).toNat = 1280 from rfl] at this
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), show (1320#64).toNat = 1320 from rfl] at this
       omega
-    · intro heq; rw [heq]
-  simp only [PcOk] at hpc5
-  split at hpc5
+    · intro heq; rw [show 40 + 40 * (lvl + 1) = 1320 by omega]
+  simp only [PcOk] at hpc10
+  split at hpc10
   · rename_i hc
     rw [hcmp] at hc
     have hlt' : lvl + 1 < 32 := by simp at hc; omega
-    exact .done _ (.inr ⟨hpc5.trans (hp.label VrfVerify.label_1_at), hlt', hrsp5, hrbx5, hr12_5,
-      hr13_5, hr14_5, hr15_5, hrbp5, hcur5, hpk5, hsibs5, hslots5, hsame5, hke5⟩)
+    exact .done _ (.inr ⟨hpc10.trans (hp.label VrfVerify.label_10_at), hlt', hrsp10, hrbx10, hrbp10,
+      hr12_10, hr13_10, hr14_10, hr15_10, hcur10, hpkPtr10, hslots10, hsame10, hke10⟩)
   · rename_i hc
     rw [hcmp] at hc
     have heq : lvl + 1 = 32 := by simp at hc; omega
-    rw [heq] at hcur5
-    exact .done _ (.inl ⟨by rw [hpc5, Nat.add_assoc, VrfVerify.b4_next],
-      hrsp5, hrbp5, hcur5, hpk5, hslots5, hsame5, hke5⟩)
+    rw [heq] at hcur10
+    exact .done _ (.inl ⟨by rw [hpc10, Nat.add_assoc, VrfVerify.b9_next],
+      hrsp10, hcur10, hpkPtr10, hslots10, hsame10, hke10⟩)
 
-/-- Phase 3: `b5` + `memcmp(frm+96, frm+144, 40)` + `b6` (sete + epilogue + `retq`). -/
+/-- Phase 3: `b10` + `memcmp(frm+96, pkPtr, 40)` + `b11` (`setne %al; jmp .LVrfVerify_12`) + `b15` (epilogue + `retq`). -/
 private theorem epilogue_phase (hp : Placed VrfVerify.code k)
     (hmemcmp : Spec (Labels.label Memcmp.entryLabel) MemcmpPre MemcmpPost)
     {pkBytes : Vector UInt8 pkSize} {proofBytes : Vector UInt8 proofSize}
     {m0 : MachineData} {retAddr : Int64}
-    (hpre : VerifyPre vrfStackSize .rdi .rdx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr)
+    (hpre : VerifyPre vrfStackSize .rdi .rcx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr)
     {st : MachineState}
-    (hAC : AfterClimb m0 k pkBytes.toList proofBytes.toList st) :
+    (hAC : AfterClimb m0 k proofBytes.toList st) :
     Eventually (step1 Host.exe)
       (fun st' =>
         st'.pc = retOf m0 ∧
         rspOf st'.data = rspOf m0 + 8#64 ∧
         reg st'.data .rax =
-          (if LeanVrf.verify ⟨pkBytes⟩ (UInt64.ofBitVec (reg m0 .rsi)) ⟨proofBytes⟩ then 1 else 0) ∧
+          (if LeanVrf.verify ⟨pkBytes⟩ (UInt64.ofBitVec (reg m0 .rdx)) ⟨proofBytes⟩ then 0 else 1) ∧
         SameOutside m0.dmem st'.data.dmem (InRange (stackBelow m0 vrfStackSize) vrfStackSize) ∧
         Saved m0 st'.data) st := by
-  obtain ⟨hstk, -, -, -, -, -, hgot⟩ := id hpre
+  obtain ⟨hstk, -, -, -, ⟨hpkB, hpkNw, hpkAp⟩, -, hgot⟩ := id hpre
+  dsimp only [EthXmss.Model.X64.reg] at hpkB hpkNw hpkAp
   have hpkLen : pkBytes.toList.length = 40 := pkBytes.length_toList
   have hpfLen : proofBytes.toList.length = 1320 := proofBytes.length_toList
-  dsimp only [vrfStackSize, retAddrSize, stackBottom] at hstk hgot
-  have hsp2560 : 2560 ≤ (rspOf m0).toNat := hstk.1
+  rw [hpkLen] at hpkNw hpkAp
+  dsimp only [vrfStackSize, retAddrSize, stackBottom] at hstk hpkAp hgot
+  have hsp912 : 912 ≤ (rspOf m0).toNat := hstk.1
   have hsp8 : (rspOf m0).toNat + 8 ≤ 2 ^ 64 := hstk.2.1
-  have hspLt : (rspOf m0).toNat < 2 ^ 64 := (rspOf m0).isLt
-  let slot := m0.regs.get64 .rsi
+  let pkPtr := m0.regs.get64 .rdi
+  let slot := m0.regs.get64 .rdx
   let sb := stackBelow m0 vrfStackSize
-  let b0 := stackBelow m0 1552
-  let frm := stackBelow m0 1544
-  have hspSb : (rspOf m0).toNat = sb.toNat + 2560 := by
-    have := sub_toNat hsp2560; change sb.toNat = _ at this; omega
-  have hb0N : b0.toNat = sb.toNat + 1008 := by
-    have := sub_toNat (a := rspOf m0) (n := 1552) (by omega); change b0.toNat = _ at this; omega
-  have hfrmN : frm.toNat = sb.toNat + 1016 := by
-    have := sub_toNat (a := rspOf m0) (n := 1544) (by omega); change frm.toNat = _ at this; omega
-  have hsbLt : sb.toNat + 2568 ≤ 2 ^ 64 := by omega
-  have hb0Nw : NoWrap b0 1560 := by unfold NoWrap; omega
-  have hsbNw2560 : NoWrap sb 2560 := by unfold NoWrap; omega
+  let b0 := stackBelow m0 208
+  let frm := stackBelow m0 200
+  have hspSb : (rspOf m0).toNat = sb.toNat + 912 := by
+    have := sub_toNat hsp912; change sb.toNat = _ at this; omega
+  have hb0N : b0.toNat = sb.toNat + 704 := by
+    have := sub_toNat (a := rspOf m0) (n := 208) (by omega); change b0.toNat = _ at this; omega
+  have hfrmN : frm.toNat = sb.toNat + 712 := by
+    have := sub_toNat (a := rspOf m0) (n := 200) (by omega); change frm.toNat = _ at this; omega
+  have hsbLt : sb.toNat + 920 ≤ 2 ^ 64 := by omega
+  have hb0Nw : NoWrap b0 216 := by unfold NoWrap; omega
+  have hsbNw912 : NoWrap sb 912 := by unfold NoWrap; omega
   have hb0Add8 : b0 + 8#64 = frm := by
     apply BitVec.eq_of_toNat_eq; rw [add_toNat (by omega)]; omega
-  have hb0Map0 : Mapped m0.dmem b0 1560 := fun i hi => by
-    have := hstk.2.2 (1008 + i) (by show 1008 + i < 2560 + 8; omega)
-    rwa [show rspOf m0 - BitVec.ofNat 64 2560 + BitVec.ofNat 64 (1008 + i) = b0 + BitVec.ofNat 64 i by
+  have hb0Map0 : Mapped m0.dmem b0 216 := fun i hi => by
+    have := hstk.2.2 (704 + i) (by show 704 + i < 912 + 8; omega)
+    rwa [show rspOf m0 - BitVec.ofNat 64 912 + BitVec.ofNat 64 (704 + i) = b0 + BitVec.ofNat 64 i by
       apply BitVec.eq_of_toNat_eq
-      change (sb + BitVec.ofNat 64 (1008 + i)).toNat = (b0 + BitVec.ofNat 64 i).toNat
+      change (sb + BitVec.ofNat 64 (704 + i)).toNat = (b0 + BitVec.ofNat 64 i).toNat
       rw [add_toNat (by omega), add_toNat (by omega)]; omega] at this
+  have hpkNw' : pkPtr.toNat + 40 ≤ 2 ^ 64 := hpkNw
+  have hpkAp' : pkPtr.toNat + 40 ≤ sb.toNat ∨ sb.toNat + 920 ≤ pkPtr.toNat := hpkAp
   have hgotCmp : ∀ i < 8, st.data.dmem.get? (gotAddr "memcmp" + BitVec.ofNat 64 i) =
       m0.dmem.get? (gotAddr "memcmp" + BitVec.ofNat 64 i) := fun i hi => by
     apply hAC.same
     have hnwG : (gotAddr "memcmp").toNat + 8 ≤ 2 ^ 64 := (hgot.1 "memcmp" (by simp)).2.1
-    have hapG : (gotAddr "memcmp").toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr "memcmp").toNat :=
+    have hapG : (gotAddr "memcmp").toNat + 8 ≤ sb.toNat ∨ sb.toNat + 920 ≤ (gotAddr "memcmp").toNat :=
       (hgot.1 "memcmp" (by simp)).2.2.1
-    rw [inRange_iff hsbNw2560, add_toNat (by omega)]; omega
-  have hapB0Cmp : Apart b0 1560 (gotAddr "memcmp") 8 := by
-    have hapG : (gotAddr "memcmp").toNat + 8 ≤ sb.toNat ∨ sb.toNat + 2568 ≤ (gotAddr "memcmp").toNat :=
+    rw [inRange_iff hsbNw912, add_toNat (by omega)]; omega
+  have hapB0Cmp : Apart b0 216 (gotAddr "memcmp") 8 := by
+    have hapG : (gotAddr "memcmp").toNat + 8 ≤ sb.toNat ∨ sb.toNat + 920 ≤ (gotAddr "memcmp").toNat :=
       (hgot.1 "memcmp" (by simp)).2.2.1
     unfold Apart; omega
-  -- Step 1: b5 (call memcmp(frm+96, frm+144, 40))
-  let retAddr5 := Host.addrOf (k + VrfVerify.b5Offset + VrfVerify.b5.length)
-  let env5 := Env.ofMachine st.data [(b0, 1560), (gotAddr "memcmp", 8)] (fun _ => 0) retAddr5.toBitVec
-  have hwf5 : env5.WF := Env.wf_of ⟨⟨fun i hi => hAC.kept _ (hb0Map0 i hi), hb0Nw⟩,
+  -- Step 1: b10 (call memcmp(frm+96, pkPtr, 40))
+  let retAddr10 := Host.addrOf (k + VrfVerify.b10Offset + VrfVerify.b10.length)
+  let env10 := Env.ofMachine st.data [(b0, 216), (gotAddr "memcmp", 8)] (fun _ => 0) retAddr10.toBitVec
+  have hwf10 : env10.WF := Env.wf_of ⟨⟨fun i hi => hAC.kept _ (hb0Map0 i hi), hb0Nw⟩,
     ⟨fun i hi => by show (st.data.dmem.get? _).isSome = true; rw [hgotCmp i hi]; exact GotAt.mapped hgot (by simp) i hi,
      (hgot.1 "memcmp" (by simp)).2.1⟩, trivial⟩ (List.pairwise_pair.mpr hapB0Cmp)
-  have hm5 : Match env5 startB5 st.data := by
-    have hm := match_ofMachine (m := st.data) (regions := [(b0, 1560), (gotAddr "memcmp", 8)])
-      (vars := fun _ => 0) (ret := retAddr5.toBitVec) (sregions := [1560, 8])
+  have hm10 : Match env10 startB10 st.data := by
+    have hm := match_ofMachine (m := st.data) (regions := [(b0, 216), (gotAddr "memcmp", 8)])
+      (vars := fun _ => 0) (ret := retAddr10.toBitVec) (sregions := [216, 8])
       (known := [(.rsp, .ptr 0 8)]) (labels := []) (bounds := [])
       (aliases := [(.gotSlot "memcmp", 1, 0)])
       ⟨rfl, rfl, trivial⟩ ⟨hAC.rsp.trans hb0Add8.symm, trivial⟩
@@ -1083,184 +1321,210 @@ private theorem epilogue_phase (hp : Placed VrfVerify.code k)
     intro i hi
     show st.data.dmem.get? (gotAddr "memcmp" + BitVec.ofNat 64 (0 + i)) = some (byteOf (Labels.label "memcmp").toBitVec i)
     rw [Nat.zero_add, hgotCmp i hi]; exact GotAt.byte hgot (l := "memcmp") (by simp) hi
-  refine exec_at (infix_of VrfVerify.b5_in_code (by decide) hp) vrf_b5 hwf5 (fun _ _ => rfl)
-    hAC.pc hm5 fun st5 hm5' hpc5 => ?_
-  have hb5_0 : env5.regions[0]? = some (b0, 1560) := rfl
-  have hsame5_AC : SameOutside st.data.dmem st5.data.dmem (InRange b0 8) :=
-    same_region hm5' hwf5 hb5_0 (by decide) (by decide)
-  have hsame5 : SameOutside m0.dmem st5.data.dmem (InRange sb 2560) := fun p hp' => by
-    rw [hsame5_AC p (fun h => hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h; rw [inRange_iff hsbNw2560]; omega)),
+  have hloadPkPtr : env10.load 0 144 8 = pkPtr := by
+    apply load_of_wordAt (r := 0)
+    have hpk : WordAt st.data.dmem (frm + 136#64) pkPtr := hAC.pkPtrSlot
+    rwa [← hb0Add8, addr_add] at hpk
+  refine exec_at (infix_of VrfVerify.b10_in_code (by decide) hp) vrf_b10 hwf10 (fun _ _ => rfl)
+    hAC.pc hm10 fun st10 hm10' hpc10 => ?_
+  have hb10_0 : env10.regions[0]? = some (b0, 216) := rfl
+  have hsame10_AC : SameOutside st.data.dmem st10.data.dmem (InRange b0 8) :=
+    same_region hm10' hwf10 hb10_0 (by decide) (by decide)
+  have hsame10 : SameOutside m0.dmem st10.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame10_AC p (fun h => hp' (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega)] at h; rw [inRange_iff hsbNw912]; omega)),
         hAC.same p hp']
-  have hke5 : Kept m0.dmem st5.data.dmem := fun p hp' => hm5'.kept hwf5 p (hAC.kept p hp')
-  have hrsp5 : rspOf st5.data = b0 := (hm5'.regs .rsp _ rfl).trans (BitVec.add_zero _)
-  have hrdi5 : st5.data.regs.get64 .rdi = frm + 96#64 := by
-    have h' := hm5'.regs .rdi _ rfl
-    change st5.data.regs.get64 .rdi = b0 + BitVec.ofInt 64 104 at h'
+  have hke10 : Kept m0.dmem st10.data.dmem := fun p hp' => hm10'.kept hwf10 p (hAC.kept p hp')
+  have hrsp10 : rspOf st10.data = b0 := (hm10'.regs .rsp _ rfl).trans (BitVec.add_zero _)
+  have hrdi10 : st10.data.regs.get64 .rdi = frm + 96#64 := by
+    have h' := hm10'.regs .rdi _ rfl
+    change st10.data.regs.get64 .rdi = b0 + BitVec.ofInt 64 104 at h'
     rw [h', show BitVec.ofInt 64 104 = 104#64 from rfl, ← hb0Add8, addr_add]
-  have hrsi5 : st5.data.regs.get64 .rsi = frm + 144#64 := by
-    have h' := hm5'.regs .rsi _ rfl
-    change st5.data.regs.get64 .rsi = b0 + BitVec.ofInt 64 152 at h'
-    rw [h', show BitVec.ofInt 64 152 = 152#64 from rfl, ← hb0Add8, addr_add]
-  have hrdx5 : st5.data.regs.get64 .rdx = 40#64 := hm5'.regs .rdx _ rfl
-  have hrbp5 := (keep hm5 hm5' .rbp rfl rfl).trans hAC.rbp
-  have hcmpPre : MemcmpPre st5.data := by
+  have hrsi10 : st10.data.regs.get64 .rsi = pkPtr := (hm10'.regs .rsi _ rfl).trans hloadPkPtr
+  have hrdx10 : st10.data.regs.get64 .rdx = 40#64 := hm10'.regs .rdx _ rfl
+  have hsb10_8N : (stackBelow st10.data 8).toNat = sb.toNat + 696 := by
+    unfold stackBelow; rw [hrsp10, sub_toNat (by omega)]; omega
+  have hsb10_8Eq : stackBelow st10.data 8 = sb + 696#64 := by
+    apply BitVec.eq_of_toNat_eq; rw [hsb10_8N, add_toNat (by omega)]
+  have hcmpPre : MemcmpPre st10.data := by
     unfold MemcmpPre; dsimp only [EthXmss.Model.X64.reg]
-    rw [hrdi5, hrsi5, hrdx5, show (40#64).toNat = 40 from rfl]
-    refine ⟨⟨by rw [hrsp5]; omega, by rw [hrsp5]; omega, fun i hi => by
-        rw [hrsp5, BitVec.sub_zero]; exact hke5 _ (hb0Map0 i (by omega))⟩,
+    rw [hrdi10, hrsi10, hrdx10, show (40#64).toNat = 40 from rfl]
+    refine ⟨⟨by rw [hrsp10]; omega, by rw [hrsp10]; omega, fun i hi => by
+        show (st10.data.dmem.get? (stackBelow st10.data 8 + BitVec.ofNat 64 i)).isSome = true
+        rw [hsb10_8Eq, addr_add]; exact hke10 _ (hstk.2.2 (696 + i) (by show 696 + i < 912 + 8; omega))⟩,
       fun i hi => by rw [show frm + 96#64 + BitVec.ofNat 64 i = b0 + BitVec.ofNat 64 (104 + i) by
-          rw [← hb0Add8, addr_add, addr_add]; congr 2; omega]; exact hke5 _ (hb0Map0 (104 + i) (by omega)),
-      fun i hi => by rw [show frm + 144#64 + BitVec.ofNat 64 i = b0 + BitVec.ofNat 64 (152 + i) by
-          rw [← hb0Add8, addr_add, addr_add]; congr 2; omega]; exact hke5 _ (hb0Map0 (152 + i) (by omega)),
+          rw [← hb0Add8, addr_add, addr_add]; congr 2; omega]; exact hke10 _ (hb0Map0 (104 + i) (by omega)),
+      fun i hi => hke10 _ (by have := hpkB i (by rw [hpkLen]; exact hi); rw [this]; rfl),
       by unfold NoWrap; rw [add_toNat (by omega)]; omega,
-      by unfold NoWrap; rw [add_toNat (by omega)]; omega,
-      by unfold Apart; rw [add_toNat (by omega), add_toNat (by omega)]; omega⟩
-  refine call_then hpc5 hmemcmp hcmpPre fun st6 hpc6 hrsp6 hcmpPost => ?_
-  obtain ⟨hdmem6, heqIff, hsav6⟩ := hcmpPost
+      hpkNw,
+      by unfold Apart; rw [add_toNat (by omega)]; omega,
+      by unfold Apart; rw [add_toNat (by omega), hsb10_8N]; omega,
+      by unfold Apart; rw [hsb10_8N]; omega⟩
+  refine call_then hpc10 hmemcmp hcmpPre fun st11 hpc11 hrsp11 hcmpPost => ?_
+  obtain ⟨hsame11_10, heqIff, hsav11⟩ := hcmpPost
   dsimp only [EthXmss.Model.X64.reg] at heqIff
-  rw [hrdi5, hrsi5, hrdx5, show (40#64).toNat = 40 from rfl] at heqIff
-  have hpc6' : st6.pc = Host.addrOf (k + VrfVerify.b6Offset) := by
-    rw [hpc6, Nat.add_assoc, VrfVerify.b5_next]
-  have hrsp6' : st6.data.regs.get64 .rsp = frm := by
-    rw [show st6.data.regs.get64 .rsp = rspOf st6.data from rfl, hrsp6, hrsp5, hb0Add8]
-  have hrbp6 : st6.data.regs.get64 .rbp = m0.regs.get64 .rbp := (hsav6.1 .rbp (by decide)).trans hrbp5
-  -- Connect bytesOf to LeanVrf.verify!
+  rw [hrdi10, hrsi10, hrdx10, show (40#64).toNat = 40 from rfl] at heqIff
+  have hpc11' : st11.pc = Host.addrOf (k + VrfVerify.b11Offset) := by
+    rw [hpc11, Nat.add_assoc, VrfVerify.b10_next]
+  have hrsp11' : st11.data.regs.get64 .rsp = frm := by
+    rw [show st11.data.regs.get64 .rsp = rspOf st11.data from rfl, hrsp11, hrsp10, hb0Add8]
+  have hke11 : Kept m0.dmem st11.data.dmem := fun p hp' => hsav11.2 p (hke10 p hp')
+  have hsame11 : SameOutside m0.dmem st11.data.dmem (InRange sb 912) := fun p hp' => by
+    rw [hsame11_10 p (fun h => hp' (by rw [inRange_iff (by rw [hsb10_8N]; omega), hsb10_8N] at h; rw [inRange_iff hsbNw912]; omega)),
+        hsame10 p hp']
   have hrootLen : (climbTo (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat) slot.toNat proofBytes.toList 32).length = 40 := by
     have hleafLen : (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat).length = 40 := by
       unfold LeanVrf.leaf
       exact length_shake40_short (by simp [LeanVrf.leafDomain, hpfLen, LeanVrf.littleEndian])
     exact length_climbTo hleafLen slot.toNat proofBytes.toList hpfLen 32 (by omega)
-  have hbytesRoot : EthXmss.Model.X64.bytesOf st5.data.dmem (frm + 96#64) 40 =
+  have hbytesRoot : EthXmss.Model.X64.bytesOf st10.data.dmem (frm + 96#64) 40 =
       climbTo (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat) slot.toNat proofBytes.toList 32 :=
     bytesOf_eq_of_bytesAt (fun i hi => by
       rw [hrootLen] at hi
-      rw [hsame5_AC _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), addr_add, add_toNat (by omega)]; omega)]
+      rw [hsame10_AC _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), addr_add, add_toNat (by omega)]; omega)]
       exact hAC.root i (by rw [hrootLen]; exact hi)) hrootLen
-  have hbytesPk : EthXmss.Model.X64.bytesOf st5.data.dmem (frm + 144#64) 40 = pkBytes.toList :=
+  have hbytesPk : EthXmss.Model.X64.bytesOf st10.data.dmem pkPtr 40 = pkBytes.toList :=
     bytesOf_eq_of_bytesAt (fun i hi => by
       rw [hpkLen] at hi
-      rw [hsame5_AC _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), addr_add, add_toNat (by omega)]; omega)]
-      exact hAC.pkCopy i (by rw [hpkLen]; exact hi)) hpkLen
+      rw [hsame10 _ (by rw [inRange_iff hsbNw912, add_toNat (by unfold NoWrap at hpkNw; omega)]; omega)]
+      exact hpkB i (by rw [hpkLen]; exact hi)) hpkLen
   rw [hbytesRoot, hbytesPk] at heqIff
-  -- Step 2: b6 (sete, pop 5 callee-saved regs, retq)
-  let env6 := Env.ofMachine st6.data [(b0, 1560)]
-  have hwf6 : env6.WF := Env.wf_of ⟨⟨fun i hi => by
-    show (st6.data.dmem.get? (b0 + BitVec.ofNat 64 i)).isSome = true
-    rw [hdmem6]; exact hke5 _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
-    (List.pairwise_singleton _ _)
-  have hm6 : Match env6 startB6 st6.data :=
-    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp6'.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
-  have hloadSaved : ∀ (o : Nat) {v : BitVec 64}, 1504 ≤ o → o + 8 ≤ 1544 →
-      WordAt st.data.dmem (frm + BitVec.ofNat 64 o) v →
-      env6.load 0 (8 + o) 8 = v := fun o _ h1 h2 hw => by
-    apply load_of_wordAt (r := 0)
-    intro i hi; simp only [List.length_map, List.length_range] at hi
-    show st6.data.dmem.get? (b0 + BitVec.ofNat 64 (8 + o) + BitVec.ofNat 64 i) = _
-    rw [hdmem6, ← addr_add, hb0Add8, addr_add,
-        hsame5_AC _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)]; omega),
-        ← addr_add]
-    exact hw i (by simp [hi])
-  have s1512 : env6.load 0 1512 8 = m0.regs.get64 .rbx := hloadSaved 1504 (by decide) (by decide) hAC.savedSlots.1
-  have s1520 : env6.load 0 1520 8 = m0.regs.get64 .r12 := hloadSaved 1512 (by decide) (by decide) hAC.savedSlots.2.1
-  have s1528 : env6.load 0 1528 8 = m0.regs.get64 .r13 := hloadSaved 1520 (by decide) (by decide) hAC.savedSlots.2.2.1
-  have s1536 : env6.load 0 1536 8 = m0.regs.get64 .r14 := hloadSaved 1528 (by decide) (by decide) hAC.savedSlots.2.2.2.1
-  have s1544 : env6.load 0 1544 8 = m0.regs.get64 .r15 := hloadSaved 1536 (by decide) (by decide) hAC.savedSlots.2.2.2.2
-  have hret6 : env6.load 0 1552 8 = BitVec.ofInt 64 ((Mem.loadInt m0.dmem (rspOf m0) 8).getD 0) := by
-    have haddr : ∀ j < 8, b0 + BitVec.ofNat 64 (1552 + j) = rspOf m0 + BitVec.ofNat 64 j := fun j hj => by
-      apply BitVec.eq_of_toNat_eq; rw [add_toNat (by omega), add_toNat (by omega)]; omega
-    have hget : ∀ j < 8, m0.dmem.get? (rspOf m0 + BitVec.ofNat 64 j) =
-        some ((m0.dmem.get? (rspOf m0 + BitVec.ofNat 64 j)).getD 0) := fun j hj => by
-      have := hb0Map0 (1552 + j) (by omega); rw [haddr j hj] at this
-      revert this; cases m0.dmem.get? (rspOf m0 + BitVec.ofNat 64 j) <;> simp
-    rw [loadInt_of_get? _ _ 8 _ hget, Option.getD_some]
-    unfold Env.load; congr 2; apply List.map_congr_left
-    intro j hj; rw [List.mem_range] at hj
-    show (st6.data.dmem.get? (b0 + BitVec.ofNat 64 (1552 + j))).getD 0 = _
-    rw [hdmem6, haddr j hj, hsame5 _ (by rw [inRange_iff hsbNw2560, add_toNat (by omega)]; omega)]
-  refine exec_at (infix_of VrfVerify.b6_in_code (by decide) hp) vrf_b6 hwf6 nofun hpc6' hm6
-    fun st7 hm7' hpc7 => .done _ ?_
-  have hdmem7 : st7.data.dmem = st5.data.dmem := (hm7'.dmem_eq hwf6 (by decide)).trans hdmem6
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · simp only [PcOk] at hpc7; rw [hpc7]; sym_simp; rw [retOf, hret6]
-  · refine (hm7'.regs .rsp _ rfl).trans ?_
-    show b0 + BitVec.ofInt 64 1560 = rspOf m0 + 8#64
-    rw [show BitVec.ofInt 64 1560 = 1552#64 + 8#64 from rfl, ← BitVec.add_assoc]
-    dsimp only [b0, stackBelow]; rw [BitVec.sub_add_cancel]
-  · refine (hm7'.regs .rax _ rfl).trans ?_
+  -- Step 2: b11 (`movl %eax, %ecx; xorl %eax, %eax; testl %ecx, %ecx; setne %al; jmp .LVrfVerify_12`)
+  refine exec_at (infix_of VrfVerify.b11_in_code (by decide) hp) vrf_b11 (Env.wf_nil _) nofun hpc11'
+    (match_nil _) fun st12 hm12 hpc12 => ?_
+  have hd12 : st12.data.dmem = st11.data.dmem := hm12.dmem_eq (Env.wf_nil _) (by decide)
+  have hrsp12 : st12.data.regs.get64 .rsp = frm := (keep (match_nil _) hm12 .rsp rfl rfl).trans hrsp11'
+  have hpc12' : st12.pc = Host.addrOf (k + VrfVerify.b15Offset) := by
+    simp only [PcOk] at hpc12; exact hpc12.trans (hp.label VrfVerify.label_12_at)
+  have hrax12 : st12.data.regs.get64 .rax =
+      (if LeanVrf.verify ⟨pkBytes⟩ (UInt64.ofBitVec (reg m0 .rdx)) ⟨proofBytes⟩ then 0 else 1) := by
+    refine (hm12.regs .rax _ rfl).trans ?_
     change BinOp.apply .merge .W8 0#64
-      (if CmpOp.apply .eq .W32 (BinOp.apply .and .W32 (st6.data.regs.get64 .rax) (st6.data.regs.get64 .rax)) 0#64
+      (if !(CmpOp.apply .eq .W32
+        (BinOp.apply .and .W32 (UnOp.apply .trunc .W32 (st11.data.regs.get64 .rax)) (UnOp.apply .trunc .W32 (st11.data.regs.get64 .rax))) 0#64)
        then 1#64 else 0#64) = _
-    rw [sete_low32_eq]
+    rw [setne_low32_eq]
     have hvis := verify_eq_decide_climbTo pkBytes (UInt64.ofBitVec slot) proofBytes
     rw [UInt64.toNat_ofBitVec] at hvis
-    rw [show reg m0 .rsi = slot from rfl, hvis]
-    by_cases h : low .W32 (st6.data.regs.get64 .rax) = 0#32
+    rw [show reg m0 .rdx = slot from rfl, hvis]
+    by_cases h : low .W32 (st11.data.regs.get64 .rax) = 0#32
     · have h' := heqIff.mp h; simp [h, h']
     · have h' : ¬(climbTo (LeanVrf.leaf (proofBytes.toList.take 40) slot.toNat) slot.toNat proofBytes.toList 32 = pkBytes.toList) :=
         fun heq => h (heqIff.mpr heq)
       simp [h, h']
-  · intro p hp'; rw [hdmem7]; exact hsame5 p hp'
+  -- Step 3: b15 (addq $152, %rsp; pop 6 callee-saved regs; retq)
+  let env15 := Env.ofMachine st12.data [(b0, 216)]
+  have hwf15 : env15.WF := Env.wf_of ⟨⟨fun i hi => by
+    show (st12.data.dmem.get? (b0 + BitVec.ofNat 64 i)).isSome = true
+    rw [hd12]; exact hke11 _ (hb0Map0 i hi), hb0Nw⟩, trivial⟩
+    (List.pairwise_singleton _ _)
+  have hm15 : Match env15 startFrm st12.data :=
+    match_ofMachine ⟨rfl, trivial⟩ ⟨hrsp12.trans hb0Add8.symm, trivial⟩ trivial trivial trivial
+  have hloadSaved : ∀ (o : Nat) {v : BitVec 64}, 152 ≤ o → o + 8 ≤ 200 →
+      WordAt st.data.dmem (frm + BitVec.ofNat 64 o) v →
+      env15.load 0 (8 + o) 8 = v := fun o _ h1 h2 hw => by
+    apply load_of_wordAt (r := 0)
+    intro i hi; simp only [List.length_map, List.length_range] at hi
+    show st12.data.dmem.get? (b0 + BitVec.ofNat 64 (8 + o) + BitVec.ofNat 64 i) = _
+    rw [hd12, addr_add, show b0 + BitVec.ofNat 64 (8 + o + i) = frm + BitVec.ofNat 64 (o + i) by
+          rw [← hb0Add8, addr_add]; congr 2; omega,
+        hsame11_10 _ (by rw [inRange_iff (by rw [hsb10_8N]; omega), hsb10_8N, add_toNat (by omega)]; omega),
+        hsame10_AC _ (by rw [inRange_iff (by unfold NoWrap at hb0Nw; omega), add_toNat (by omega)]; omega),
+        ← addr_add]
+    exact hw i (by simp [hi])
+  have s160 : env15.load 0 160 8 = m0.regs.get64 .rbx := hloadSaved 152 (by decide) (by decide) hAC.savedSlots.1
+  have s168 : env15.load 0 168 8 = m0.regs.get64 .r12 := hloadSaved 160 (by decide) (by decide) hAC.savedSlots.2.1
+  have s176 : env15.load 0 176 8 = m0.regs.get64 .r13 := hloadSaved 168 (by decide) (by decide) hAC.savedSlots.2.2.1
+  have s184 : env15.load 0 184 8 = m0.regs.get64 .r14 := hloadSaved 176 (by decide) (by decide) hAC.savedSlots.2.2.2.1
+  have s192 : env15.load 0 192 8 = m0.regs.get64 .r15 := hloadSaved 184 (by decide) (by decide) hAC.savedSlots.2.2.2.2.1
+  have s200 : env15.load 0 200 8 = m0.regs.get64 .rbp := hloadSaved 192 (by decide) (by decide) hAC.savedSlots.2.2.2.2.2
+  have hret15 : env15.load 0 208 8 = BitVec.ofInt 64 ((Mem.loadInt m0.dmem (rspOf m0) 8).getD 0) := by
+    have haddr : ∀ j < 8, b0 + BitVec.ofNat 64 (208 + j) = rspOf m0 + BitVec.ofNat 64 j := fun j hj => by
+      apply BitVec.eq_of_toNat_eq; rw [add_toNat (by omega), add_toNat (by omega)]; omega
+    have hget : ∀ j < 8, m0.dmem.get? (rspOf m0 + BitVec.ofNat 64 j) =
+        some ((m0.dmem.get? (rspOf m0 + BitVec.ofNat 64 j)).getD 0) := fun j hj => by
+      have := hb0Map0 (208 + j) (by omega); rw [haddr j hj] at this
+      revert this; cases m0.dmem.get? (rspOf m0 + BitVec.ofNat 64 j) <;> simp
+    rw [loadInt_of_get? _ _ 8 _ hget, Option.getD_some]
+    unfold Env.load; congr 2; apply List.map_congr_left
+    intro j hj; rw [List.mem_range] at hj
+    show (st12.data.dmem.get? (b0 + BitVec.ofNat 64 (208 + j))).getD 0 = _
+    rw [hd12, haddr j hj, hsame11 _ (by rw [inRange_iff hsbNw912, add_toNat (by omega)]; omega)]
+  refine exec_at (infix_of VrfVerify.b15_in_code (by decide) hp) vrf_b15 hwf15 nofun hpc12' hm15
+    fun st15 hm15' hpc15 => .done _ ?_
+  have hdmem15 : st15.data.dmem = st11.data.dmem := (hm15'.dmem_eq hwf15 (by decide)).trans hd12
+  refine ⟨?_, ?_, (keep hm15 hm15' .rax rfl rfl).trans hrax12, ?_, ?_, ?_⟩
+  · simp only [PcOk] at hpc15; rw [hpc15]; sym_simp; rw [retOf, hret15]
+  · refine (hm15'.regs .rsp _ rfl).trans ?_
+    show b0 + BitVec.ofInt 64 216 = rspOf m0 + 8#64
+    rw [show BitVec.ofInt 64 216 = 208#64 + 8#64 from rfl, ← BitVec.add_assoc]
+    dsimp only [b0, stackBelow]; rw [BitVec.sub_add_cancel]
+  · intro p hp'; rw [hdmem15]; exact hsame11 p hp'
   · intro r hr
     cases r <;> try exact absurd hr (by decide)
-    · exact (hm7'.regs .rbx _ rfl).trans (by sym_simp; exact s1512)
-    · exact (hm7'.regs .rbp _ rfl).trans hrbp6
-    · exact (hm7'.regs .r12 _ rfl).trans (by sym_simp; exact s1520)
-    · exact (hm7'.regs .r13 _ rfl).trans (by sym_simp; exact s1528)
-    · exact (hm7'.regs .r14 _ rfl).trans (by sym_simp; exact s1536)
-    · exact (hm7'.regs .r15 _ rfl).trans (by sym_simp; exact s1544)
-  · intro p hp'; rw [hdmem7]; exact hke5 p hp'
+    · exact (hm15'.regs .rbx _ rfl).trans (by sym_simp; exact s160)
+    · exact (hm15'.regs .rbp _ rfl).trans (by sym_simp; exact s200)
+    · exact (hm15'.regs .r12 _ rfl).trans (by sym_simp; exact s168)
+    · exact (hm15'.regs .r13 _ rfl).trans (by sym_simp; exact s176)
+    · exact (hm15'.regs .r14 _ rfl).trans (by sym_simp; exact s184)
+    · exact (hm15'.regs .r15 _ rfl).trans (by sym_simp; exact s192)
+  · intro p hp'; rw [hdmem15]; exact hke11 p hp'
 
-/-- Raw host-polymorphic correctness of `vrf_verify` (before `stripZmmsDfHost` lifting). -/
-private theorem verify_raw (hCore : CorePlaced)
+/-- Raw host-polymorphic valid-argument correctness of `vrf_verify` (before `stripZmmsDfHost` lifting). -/
+private theorem verify_valid_raw (hCore : CorePlaced)
     (pkBytes : Vector UInt8 pkSize) (proofBytes : Vector UInt8 proofSize)
     (m0 : MachineData) (retAddr : Int64)
-    (hpre : VerifyPre vrfStackSize .rdi .rdx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr) :
+    (hValid : checkedErrorCode (reg m0 .rdi) (reg m0 .rsi) (reg m0 .rcx) (reg m0 .r8) = none)
+    (hpre : VerifyPre vrfStackSize .rdi .rcx ["memcpy", "memset", "memcmp"] pkBytes proofBytes m0 retAddr) :
     Eventually (step1 Host.exe)
       (fun st =>
         st.pc = retOf m0 ∧
         rspOf st.data = rspOf m0 + 8#64 ∧
         reg st.data .rax =
-          (if LeanVrf.verify ⟨pkBytes⟩ (UInt64.ofBitVec (reg m0 .rsi)) ⟨proofBytes⟩ then 1 else 0) ∧
+          (if LeanVrf.verify ⟨pkBytes⟩ (UInt64.ofBitVec (reg m0 .rdx)) ⟨proofBytes⟩ then 0 else 1) ∧
         SameOutside m0.dmem st.data.dmem (InRange (stackBelow m0 vrfStackSize) vrfStackSize) ∧
         Saved m0 st.data)
       ⟨m0, Labels.label VrfVerify.entryLabel⟩ := by
   obtain ⟨⟨_, hVerify⟩, ⟨_, hMemcmp⟩, ⟨_, hMemcpy⟩, ⟨_, hMemset⟩,
-          ⟨_, hKeccakF⟩, ⟨_, hUpdate⟩, ⟨_, hShake⟩⟩ := hCore
+          ⟨_, hKeccakF⟩, ⟨_, hUpdate⟩, ⟨_, hFin⟩, ⟨_, hShake⟩⟩ := hCore
   have hmc : Spec (Labels.label Memcmp.entryLabel) MemcmpPre MemcmpPost := memcmp_spec hMemcmp
-  have hcp : Spec (Labels.label Memcpy.entryLabel) MemcpyPre MemcpyPost := memcpy_spec hMemcpy
-  have hms : Spec (Labels.label Memset.entryLabel) MemsetPre MemsetPost := memset_spec hMemset
+  have hcp : Spec (Labels.label Memcpy.entryLabel) VrfMemcpyPre VrfMemcpyPost := memcpy_spec hMemcpy
+  have hms : Spec (Labels.label Memset.entryLabel) VrfMemsetPre VrfMemsetPost := memset_spec hMemset
   have hkf : Spec (Labels.label KeccakF.entryLabel) VrfKeccakFPre VrfKeccakFPost := keccakF_spec hKeccakF
   have hupd : ∀ {m : MachineData} {pos : Nat}, UpdateShortPre pos m →
       Eventually (step1 Host.exe)
         (fun st => st.pc = retOf m ∧ rspOf st.data = rspOf m + 8#64 ∧ UpdateShortPost pos m st.data)
         ⟨m, Labels.label Update.entryLabel⟩ := fun h => update_short_spec hUpdate hcp h
+  have hfin : ∀ {msg : List UInt8},
+      Spec (Labels.label FinalizeShake.entryLabel) (FinalizeShakePre msg) (FinalizeShakePost msg) :=
+    fun {_} => finalizeShake_spec hFin hms hkf
   have hshk : ∀ {m : MachineData} {parts : List (BitVec 64 × List UInt8)}, Shake256Pre parts m →
       Eventually (step1 Host.exe)
         (fun st => st.pc = retOf m ∧ rspOf st.data = rspOf m + 8#64 ∧ Shake256Post parts m st.data)
-        ⟨m, Labels.label Shake256.entryLabel⟩ := fun h => shake256_spec hShake hcp hms hkf hupd h
-  refine Eventually.bind (setup_phase hVerify hcp hshk hpre) fun st0 hI0 => ?_
-  have hclimb := Sym.loop (tr := step1 Host.exe) (Q := AfterClimb m0 _ pkBytes.toList proofBytes.toList)
-    (fun μ st => ∃ lvl, μ = 32 - lvl ∧ ClimbInv m0 _ pkBytes.toList proofBytes.toList lvl st)
+        ⟨m, Labels.label Shake256.entryLabel⟩ := fun h => shake256_spec hShake hms hupd hfin _ h
+  refine Eventually.bind (setup_phase hVerify hshk hValid hpre) fun st0 hI0 => ?_
+  have hclimb := Sym.loop (tr := step1 Host.exe) (Q := AfterClimb m0 _ proofBytes.toList)
+    (fun μ st => ∃ lvl, μ = 32 - lvl ∧ ClimbInv m0 _ proofBytes.toList lvl st)
     (fun _ _ ⟨lvl, _, hI⟩ => Eventually.mono (climb_step hVerify hshk hpre hI) fun st' h =>
       h.imp_right fun h' => ⟨32 - (lvl + 1), by have := hI.lt; omega, lvl + 1, rfl, h'⟩)
     ⟨0, rfl, hI0⟩
   exact Eventually.bind hclimb fun _ hAC => epilogue_phase hVerify hmc hpre hAC
 
 omit [Host] in
-/-- **Full-memory correctness of x86-64 `vrf_verify`** (including `zmms` and `df` preservation). -/
-theorem verify_correct : VerifyCorrect := by
-  intro host hCore pkBytes proofBytes initState retAddr hpre
+/-- **Full-memory valid-argument correctness of x86-64 `vrf_verify`** (including `zmms` and `df` preservation). -/
+theorem verify_valid_correct : VerifyValidCorrect := by
+  intro host hCore pkBytes proofBytes initState retAddr hValid hpre
   have hnoVerify : VrfVerify.code.all noZmmsDf = true := by decide +kernel
   have hnoMemcmp : Memcmp.code.all noZmmsDf = true := by decide +kernel
   have hnoMemcpy : Memcpy.code.all noZmmsDf = true := by decide +kernel
   have hnoMemset : Memset.code.all noZmmsDf = true := by decide +kernel
   have hnoKeccakF : KeccakF.code.all noZmmsDf = true := by decide +kernel
   have hnoUpdate : Update.code.all noZmmsDf = true := by decide +kernel
+  have hnoFin : FinalizeShake.code.all noZmmsDf = true := by decide +kernel
   have hnoShake : Shake256.code.all noZmmsDf = true := by decide +kernel
   have hRet : retOf initState = retAddr := retOf_of_bytesAt_retAddr hpre.2.1
   have hL : @instLabelsOfHost (stripZmmsDfHost host) = @instLabelsOfHost host :=
     stripZmmsDfHost_labels host
-  obtain ⟨⟨kV, hV⟩, ⟨kC, hC⟩, ⟨kP, hP⟩, ⟨kS, hS⟩, ⟨kK, hK⟩, ⟨kU, hU⟩, ⟨kH, hH⟩⟩ := hCore
+  obtain ⟨⟨kV, hV⟩, ⟨kC, hC⟩, ⟨kP, hP⟩, ⟨kS, hS⟩, ⟨kK, hK⟩, ⟨kU, hU⟩, ⟨kF, hF⟩, ⟨kH, hH⟩⟩ := hCore
   have hCoreStrip : @CorePlaced (stripZmmsDfHost host) :=
     @CorePlaced.mk (stripZmmsDfHost host)
       ⟨kV, hV.toStripZmmsDf hnoVerify⟩
@@ -1269,11 +1533,12 @@ theorem verify_correct : VerifyCorrect := by
       ⟨kS, hS.toStripZmmsDf hnoMemset⟩
       ⟨kK, hK.toStripZmmsDf hnoKeccakF⟩
       ⟨kU, hU.toStripZmmsDf hnoUpdate⟩
+      ⟨kF, hF.toStripZmmsDf hnoFin⟩
       ⟨kH, hH.toStripZmmsDf hnoShake⟩
   have hpreStrip : @VerifyPre (@instLabelsOfHost (stripZmmsDfHost host))
-      vrfStackSize .rdi .rdx ["memcpy", "memset", "memcmp"] pkBytes proofBytes initState retAddr :=
+      vrfStackSize .rdi .rcx ["memcpy", "memset", "memcmp"] pkBytes proofBytes initState retAddr :=
     hL.symm ▸ hpre
-  have hstrip := @verify_raw (stripZmmsDfHost host) hCoreStrip pkBytes proofBytes initState retAddr hpreStrip
+  have hstrip := @verify_valid_raw (stripZmmsDfHost host) hCoreStrip pkBytes proofBytes initState retAddr hValid hpreStrip
   have hlifted := Eventually.lift_stripZmmsDf hstrip
   rw [hL, hRet] at hlifted
   exact Eventually.mono hlifted fun st ⟨⟨h1, h2, h3, h4, h5⟩, hz, hd⟩ => ⟨h1, h2, h3, h4, h5, hz, hd⟩
@@ -1317,11 +1582,11 @@ theorem verifyPre_restrict [Labels] {stackSize : Nat} {pkReg proofReg : Reg64}
   exact List.mem_append_right _ (List.mem_map_of_mem hl)
 
 omit [Host] in
-/-- **Memory-confined correctness of x86-64 `vrf_verify`**. -/
-theorem verify_confined : VerifyConfined := by
-  intro _ hCore pkBytes proofBytes initState retAddr hpre
+/-- **Memory-confined valid-argument correctness of x86-64 `vrf_verify`**. -/
+theorem verify_valid_confined : VerifyValidConfined := by
+  intro _ hCore pkBytes proofBytes initState retAddr hValid hpre
   exact ⟨fun _ hOut => restrictMemory_outside initState.dmem hOut,
-    verify_correct hCore pkBytes proofBytes _ retAddr (verifyPre_restrict hpre)⟩
+    verify_valid_correct hCore pkBytes proofBytes _ retAddr hValid (verifyPre_restrict hpre)⟩
 
 end
 

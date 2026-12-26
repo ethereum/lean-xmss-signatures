@@ -5,9 +5,9 @@
 //! - `proved_xmss_asm.o` (`xmss-verify-*.s`): leanXMSS checked C-ABI verifier and
 //!   self-contained Keccak-256/memory primitives, exposing only
 //!   `__eth_xmss_proved_xmss_verify` (global, hidden).
-//! - `proved_vrf_asm.o` (`vrf-verify-*.s`): leanVRF verifier, checked C-ABI wrapper, and
+//! - `proved_vrf_asm.o` (`vrf-verify-*.s`): leanVRF checked C-ABI verifier and
 //!   self-contained SHAKE256/memory primitives, exposing only
-//!   `__eth_vrf_proved_vrf_verify_checked` (global, hidden).
+//!   `__eth_vrf_proved_vrf_verify` (global, hidden).
 //!
 //! Platform notes for Linux `AArch64` consumers:
 //! - The proved `AArch64` assembly files do not emit `bti c` landing pads or
@@ -128,15 +128,14 @@ fn main() {
     run(
         Command::new(&llvm_objcopy)
             .arg("--redefine-sym=vrf_verify=__eth_vrf_proved_vrf_verify")
-            .arg("--redefine-sym=vrf_verify_checked=__eth_vrf_proved_vrf_verify_checked")
             .arg(&vrf_obj_path),
-        "rename entry symbols in proved_vrf_asm.o",
+        "rename entry symbol in proved_vrf_asm.o",
     );
 
     run(
         Command::new(&llvm_objcopy)
-            .arg("--keep-global-symbol=__eth_vrf_proved_vrf_verify_checked")
-            .arg("--set-symbol-visibility=__eth_vrf_proved_vrf_verify_checked=hidden")
+            .arg("--keep-global-symbol=__eth_vrf_proved_vrf_verify")
+            .arg("--set-symbol-visibility=__eth_vrf_proved_vrf_verify=hidden")
             .arg(&vrf_obj_path),
         "localize non-entry symbols in proved_vrf_asm.o",
     );

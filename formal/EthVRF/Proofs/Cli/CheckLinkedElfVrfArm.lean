@@ -22,21 +22,23 @@ open EthXmss.Proofs.Elf.Binary.CliArgs
 
 def usage : String :=
   "usage: check-linked-elf-vrf-arm [--allow-aarch64-adrp-relax] [--no-require-caller] [--entry-hint NAME=ADDR] ELF...\n\
+   --allow-aarch64-adrp-relax accepts linker-relaxed ADRP+ADD sequences (non-theorem-backed:\n\
+   the linked-ELF theorem proves only the strict allowAdrpRelax = false check).\n\
    The caller check (on by default) requires a call (`bl`, `b`, or `blr`/`br` through a read-only GOT slot)\n\
-   from outside the proved code to `vrf_verify_checked`; it is an accident gate, not a proof."
+   from outside the proved code to `vrf_verify`; it is an accident gate, not a proof."
 
 def checkBytes (elfBytes : ByteArray) (cli : ElfCliArgs) : Except String String := do
   let spec := vrfArmElfSpec
   let lay ← checkLinkedElfArm spec elfBytes cli.entryHints cli.allowAdrpRelax
   let elf ← EthXmss.Model.Binary.Elf64.parse elfBytes
-  -- Entry points: `vrf_verify` (index 0) and `vrf_verify_checked` (index 7).
-  for (name, copies) in armDuplicateCopies (spec.codeFns.take 1 ++ spec.codeFns.drop 7) elf
+  -- Entry point: `vrf_verify` (index 0).
+  for (name, copies) in armDuplicateCopies (spec.codeFns.take 1) elf
       [] none do
     throw s!"{copies.length} copies of proved function `{name}` at {copies.map hexNat}"
   let proved := lay.codeAddrs.zip (spec.codeFns.map fun p => countArmInstrs p.2 * 4)
   let mut callerLines : List String := []
   if cli.requireCaller then
-    for (name, _) in spec.codeFns.drop 7 do
+    for (name, _) in spec.codeFns.take 1 do
       let some (_, va) := (spec.codeFns.map (·.1)).zip lay.codeAddrs |>.find? (·.1 == name)
         | throw s!"internal: no address for `{name}`"
       match armCallersOf elf va proved with
@@ -48,7 +50,7 @@ def checkBytes (elfBytes : ByteArray) (cli : ElfCliArgs) : Except String String 
   for ((lbl, bs), va) in spec.rodataSecs.zip lay.rodataAddrs do
     lines := lines ++ [s!"  rodata {lbl}: {hexNat va} ({bs.length} B)"]
   let totalInsns := (spec.codeFns.map fun p => countArmInstrs p.2).foldl (· + ·) 0
-  let relaxNote := if cli.allowAdrpRelax then ", adrp-relax" else ""
+  let relaxNote := if cli.allowAdrpRelax then ", adrp-relax (non-theorem-backed)" else ""
   let header := s!"OK aarch64 VRF ({spec.codeFns.length} functions, {totalInsns} instructions, {spec.rodataSecs.length} rodata tables{relaxNote})"
   pure (String.intercalate "\n" (header :: lines ++ callerLines))
 
