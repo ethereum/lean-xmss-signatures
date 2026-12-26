@@ -20,7 +20,7 @@ Building from source on Linux requires `clang` and Rust's `llvm-tools` component
 | --- | --- |
 | Proved asm (`proved`) & [C native (`eth-xmss-vrf-native`)](native/README.md) | `(cd bindings && cargo test --release --workspace)` |
 | [Python (`eth-xmss-vrf`)](python/README.md) | `(cd bindings/python && uv run --extra dev pytest tests/)` |
-| [Node.js (`@ethereum/eth-xmss-vrf`)](node/README.md) | `(cd bindings/node && npm install && npm run build && npm test)` |
+| [Node.js (`@kevaundray/eth-xmss-vrf`)](node/README.md) | `(cd bindings/node && npm install && npm run build && npm test)` |
 | [Go (`ethxmssvrf`)](go/README.md) | stage static lib, then `(cd bindings/go && CGO_LDFLAGS=-Wl,--no-relax go test -v ./...)` |
 | [Java (`org.ethereum.ethxmssvrf`)](java/README.md) | `gradle -p bindings/java test` |
 | [Nim (`eth_xmss_vrf`)](nim/README.md) | stage static lib, then `(cd bindings/nim && nimble test -d:ethXmssVrfNativeDir=...)` |
