@@ -1,0 +1,257 @@
+name: Release Node.js (npm)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git tag or ref to build and publish (defaults to current branch/tag)
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: Build, pack, and smoke-test tarballs without uploading to npm
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build addon (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Ensure clang is available on Linux
+        if: runner.os == 'Linux'
+        run: command -v clang >/dev/null || (sudo apt-get update && sudo apt-get install -y clang)
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: llvm-tools
+
+      - name: Build native addon
+        working-directory: bindings/node
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npx napi build --platform --release --target "${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-binding-${{ matrix.target }}
+          path: bindings/node/eth_xmss_vrf_node.*.node
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload generated JS/TS loader
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-loader
+          path: |
+            bindings/node/index.js
+            bindings/node/index.d.ts
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Pack npm tarballs
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: bindings/node/artifacts
+          pattern: node-binding-*
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: node-loader
+          path: bindings/node
+
+      - name: Assemble platform packages and pack tarballs
+        working-directory: bindings/node
+        run: |
+          set -euo pipefail
+          npm ci
+          npx napi create-npm-dirs
+          npx napi artifacts --output-dir artifacts
+          npx napi pre-publish --tagstyle npm --no-gh-release --skip-optional-publish
+          for dir in . npm/*/; do
+            cat ../../LICENSE-MIT ../../LICENSE-APACHE > "$dir/LICENSE"
+          done
+          mkdir -p dist
+          npm pack --ignore-scripts --pack-destination dist
+          for dir in npm/*/; do
+            npm pack --ignore-scripts --pack-destination dist "./$dir"
+          done
+          ls -la dist
+          node -e '
+            const fs = require("node:fs");
+            const root = require("./package.json");
+            const targets = fs.readdirSync("npm");
+            for (const target of targets) {
+              const name = root.name + "-" + target;
+              if (root.optionalDependencies[name] !== root.version) {
+                throw new Error(name + " missing from optionalDependencies");
+              }
+              const tgz = "dist/kevaundray-eth-xmss-vrf-" + target + "-" + root.version + ".tgz";
+              if (!fs.existsSync(tgz)) throw new Error(tgz + " not packed");
+            }
+            if (Object.keys(root.optionalDependencies).length !== targets.length) {
+              throw new Error("unexpected optionalDependencies count");
+            }
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-packages
+          path: bindings/node/dist/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke-test:
+    name: Smoke-test packed tarballs (${{ matrix.package }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            package: linux-x64-gnu
+          - os: ubuntu-24.04-arm
+            package: linux-arm64-gnu
+          - os: macos-latest
+            package: darwin-arm64
+          - os: windows-latest
+            package: win32-x64-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: node-packages
+          path: dist
+
+      - name: Install packed tarballs and verify XMSS + VRF
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./bindings/node/package.json").version')
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          root_tgz="$(pwd)/dist/kevaundray-eth-xmss-vrf-${version}.tgz"
+          plat_tgz="$(pwd)/dist/kevaundray-eth-xmss-vrf-${{ matrix.package }}-${version}.tgz"
+          (cd "$tmp" && npm init -y >/dev/null && npm install --no-audit --no-fund "$plat_tgz" "$root_tgz")
+          node -e '
+            const assert = require("node:assert/strict");
+            const exv = require(process.argv[1]);
+            (async () => {
+              const seed = Buffer.alloc(exv.SEED_LEN, 1);
+              const msg = Buffer.alloc(exv.XMSS_MESSAGE_LEN, 0x42);
+              const xmss = await exv.XmssSecretKey.fromSeed(seed, 2);
+              const sig = await xmss.sign(msg, 0);
+              assert.equal(exv.xmssVerify(xmss.publicKey, msg, sig), true);
+              const vrf = await exv.VrfSecretKey.fromSeed(seed, 10, 20);
+              const proof = await vrf.prove(15);
+              assert.equal(exv.vrfVerify(vrf.publicKey, 15, proof), true);
+              console.log("smoke test passed on", process.platform, process.arch);
+            })().catch((err) => { console.error(err); process.exit(1); });
+          ' "$tmp/node_modules/@kevaundray/eth-xmss-vrf"
+
+  publish:
+    name: Publish to npm
+    needs: [package, smoke-test]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@kevaundray/eth-xmss-vrf
+    permissions:
+      id-token: write
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: node-packages
+          path: dist
+
+      # Node.js 24 ships npm 11.5+ required for npm OIDC Trusted Publishing.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # Bootstrap token for first publish of new packages; once Trusted Publishing is attached on
+      # npmjs.com, NPM_TOKEN can be removed and npm uses OIDC automatically.
+      - name: Configure bootstrap token
+        if: env.NPM_TOKEN != ''
+        run: npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+
+      - name: Publish platform packages, then root package
+        run: |
+          set -euo pipefail
+          root=$(ls ./dist/kevaundray-eth-xmss-vrf-[0-9]*.tgz)
+          version=$(tar -xzOf "$root" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).version')
+          case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
+          publish() {
+            local pkg
+            pkg=$(tar -xzOf "$1" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).name')
+            if [ "$(npm view "${pkg}@${version}" version 2>/dev/null || true)" = "$version" ]; then
+              echo "${pkg}@${version} is already published"
+            else
+              npm publish "$1" --access public --provenance --tag "$tag"
+            fi
+          }
+          for tarball in ./dist/*.tgz; do
+            if [ "$tarball" != "$root" ]; then
+              publish "$tarball"
+            fi
+          done
+          publish "$root"
