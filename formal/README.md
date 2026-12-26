@@ -74,9 +74,10 @@ other dependencies):
   1. `LeanVrf.verify_prove_correct` — for every seed, every pruned or full slot range `[first, last]`
      within `0..2^32 - 1`, and every `slot ∈ [first, last]`, `verifyBytes` accepts `proveBytes`
      against `publicKeyBytes`.
-  2. `VrfAsm.{X64,Arm}.vrf_verify`, `vrf_verify_checked` — memory-confined and full-memory
-     functional correctness against `LeanVrf.verify` (for all 64-bit slots), write framing, and
-     System V / AAPCS64 ABI preservation of the core verifier and C-ABI entry point.
+  2. `VrfAsm.{X64,Arm}.vrf_verify` — memory-confined and full-memory functional correctness against
+     `LeanVrf.verify` (for all 64-bit slots), write framing (912 B stack on x86-64, 816 B on
+     AArch64), invalid-argument error codes (`2..5`), and System V / AAPCS64 ABI preservation of
+     the single C-ABI `vrf_verify` entry point used by all bindings.
   3. `VrfAsm.{X64,Arm}.linked_elf_verify_confined` — any raw ELF64 binary accepted by
      `verify{X64,Arm}Elf` satisfies the confined VRF verification theorems.
 - **`EthVRF/Proofs/`** — proves `LeanVrf.verify_prove_correct` and the x86-64 / AArch64 assembly
@@ -135,10 +136,11 @@ auditor only needs to inspect the following components (everything under `EthXms
    and x86-64/AArch64 instruction decoder that verifies the compiled `libeth_xmss_vrf_native.so`,
    Python extension `.so`, and Node.js `.node` addon directly from raw bytes.
 5. **Reproducible Rust-to-assembly check** ([`scripts/gen-asm.sh`](scripts/gen-asm.sh) &
-   [`Dockerfile.asm`](Dockerfile.asm)): `gen-asm.sh --scheme xmss --verify-pinned` compiles
-   `src/xmss/verify.rs` + `formal/verified_asm/xmss_entry.rs` with pinned `rustc 1.99.1` and
-   `--remap-path-prefix` and asserts byte-for-byte equality against the committed
-   `verified_asm/xmss-verify-{x86_64,aarch64}.{s,aligns}`.
+   [`Dockerfile.asm`](Dockerfile.asm)): `gen-asm.sh --scheme xmss --verify-pinned` and
+   `gen-asm.sh --scheme vrf --verify-pinned` compile `src/{xmss/verify,vrf/mod}.rs` +
+   `formal/verified_asm/{xmss,vrf}_entry.rs` with pinned `rustc 1.99.1` and `--remap-path-prefix`
+   and assert byte-for-byte equality against the committed
+   `verified_asm/{xmss-verify,vrf-verify}-{x86_64,aarch64}.{s,aligns}`.
 
 > Note: `verified_asm/{xmss-verify,vrf-verify}-{x86_64,aarch64}.s` are pinned
 > rustc 1.99.1 fat-LTO artifacts (compiled without SIMD/FP registers because Kraken models

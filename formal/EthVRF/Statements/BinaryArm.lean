@@ -17,7 +17,7 @@ namespace VrfAsm.Statement.BinaryArm
 open EthXmss.Model EthXmss.Model.Arm EthXmss.Model.Arm.BinaryBridge
 open EthVRF.Asm.Arm.Vrf VrfAsm.Statement VrfAsm.Statement.Arm
 
-/-- Binary ELF64 specification for AArch64 `vrf_verify` and `vrf_verify_checked`. -/
+/-- Binary ELF64 specification for AArch64 `vrf_verify`. -/
 def vrfArmElfSpec : ArmElfSpec where
   codeFns :=
     [ (VrfVerify.entryLabel, VrfVerify.code),
@@ -26,13 +26,13 @@ def vrfArmElfSpec : ArmElfSpec where
       (Memset.entryLabel, Memset.code),
       (KeccakF.entryLabel, KeccakF.code),
       (Update.entryLabel, Update.code),
-      (Shake256.entryLabel, Shake256.code),
-      (VrfVerifyChecked.entryLabel, VrfVerifyChecked.code) ]
+      (FinalizeShake.entryLabel, FinalizeShake.code),
+      (Shake256.entryLabel, Shake256.code) ]
   rodataSecs :=
     [ (leafDomainLabel, leafDomainBytes),
       (roundConstsLabel, roundConstsBytes) ]
   hiddenSyms :=
-    let base := [ VrfVerify.entryLabel, VrfVerifyChecked.entryLabel ]
+    let base := [ VrfVerify.entryLabel ]
     base ++ base.map (fun s => "__eth_vrf_proved_" ++ s)
   allowExt := fun _ => false
 
@@ -40,7 +40,7 @@ def vrfArmElfSpec : ArmElfSpec where
 by `verifyArmElf` against `vrfArmElfSpec` (with `allowAdrpRelax = false`; CLI
 `--allow-aarch64-adrp-relax` falls outside this theorem), `mkArmHost` (at unshifted ELF virtual
 addresses, `loadBias = 0`) places the `.rodata` labels at `lay.rodataAddrs[0..1]` and satisfies
-`VerifyConfinedOn`, `VerifyCheckedInvalidOn`, and `VerifyCheckedValidConfinedOn`.
+`VerifyInvalidOn` and `VerifyValidConfinedOn`.
 
 Its proof uses only the structural part of acceptance (`verifyArmElf_layout`): that `elfBytes`
 decodes to these programs and passes `.rodata` and segment checks is enforced by the executable
@@ -51,7 +51,7 @@ def LinkedElfVerifyConfined : Prop :=
     letI : EthXmss.Model.Arm.Host := mkArmHost vrfArmElfSpec lay (verifyArmElf_structuralOk hok)
     (leafDomainAddr = (Int64.ofNat (lay.rodataAddrs.getD 0 0)).toBitVec) ∧
     (roundConstsAddr = (Int64.ofNat (lay.rodataAddrs.getD 1 0)).toBitVec) ∧
-    VerifyConfinedOn ∧ VerifyCheckedInvalidOn ∧ VerifyCheckedValidConfinedOn
+    VerifyInvalidOn ∧ VerifyValidConfinedOn
 
 end VrfAsm.Statement.BinaryArm
 

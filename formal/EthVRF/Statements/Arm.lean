@@ -8,16 +8,16 @@ public import EthVRF.Asm.Arm.Memcpy
 public import EthVRF.Asm.Arm.Memset
 public import EthVRF.Asm.Arm.KeccakF
 public import EthVRF.Asm.Arm.Update
+public import EthVRF.Asm.Arm.FinalizeShake
 public import EthVRF.Asm.Arm.Shake256
 public import EthVRF.Asm.Arm.VrfVerify
-public import EthVRF.Asm.Arm.VrfVerifyChecked
 public import EthVRF.Asm.Arm.Rodata
 
 /-!
 # End-theorem statements for the AArch64 rustc-compiled leanVRF verifier
 
-Statement-only module defining the correctness and confinement statements for `vrf_verify` and
-the C-ABI `vrf_verify_checked` entry point over `EthXmss.Model.Arm.Host`.
+Statement-only module defining the correctness and confinement statements for the single C-ABI
+entry point `vrf_verify` over `EthXmss.Model.Arm.Host`.
 Proved in `EthVRF/Proofs/VrfAsm/Arm.lean` under Lean's three standard axioms.
 -/
 
@@ -44,10 +44,7 @@ abbrev leafDomainSize : Nat := leafDomainBytes.length
 abbrev roundConstsSize : Nat := roundConstsBytes.length
 
 /-- Stack bytes below entry SP used by `vrf_verify` and its callees. -/
-abbrev vrfStackSize : Nat := 2144
-
-/-- Stack bytes below entry SP used by `vrf_verify_checked`. -/
-abbrev checkedStackSize : Nat := 16 + vrfStackSize
+abbrev vrfStackSize : Nat := 816
 
 /-- Address of the `"VRF_LEAF"` domain separator in `.rodata`. -/
 abbrev leafDomainAddr [Labels] : BitVec 64 := (label leafDomainLabel).toBitVec
@@ -55,17 +52,18 @@ abbrev leafDomainAddr [Labels] : BitVec 64 := (label leafDomainLabel).toBitVec
 /-- Address of the Keccak round constants table in `.rodata`. -/
 abbrev roundConstsAddr [Labels] : BitVec 64 := (label roundConstsLabel).toBitVec
 
-/-- All seven core functions (`vrf_verify` and its six callees) are placed in `Host.prog`. -/
+/-- All eight functions (`vrf_verify` and its seven callees) are placed in `Host.prog`. -/
 structure CorePlaced [EthXmss.Model.Arm.Host] : Prop where
-  verify   : ∃ k, Placed VrfVerify.code k
-  memcmp   : ∃ k, Placed Memcmp.code k
-  memcpy   : ∃ k, Placed Memcpy.code k
-  memset   : ∃ k, Placed Memset.code k
-  keccakF  : ∃ k, Placed KeccakF.code k
-  update   : ∃ k, Placed Update.code k
-  shake256 : ∃ k, Placed Shake256.code k
+  verify        : ∃ k, Placed VrfVerify.code k
+  memcmp        : ∃ k, Placed Memcmp.code k
+  memcpy        : ∃ k, Placed Memcpy.code k
+  memset        : ∃ k, Placed Memset.code k
+  keccakF       : ∃ k, Placed KeccakF.code k
+  update        : ∃ k, Placed Update.code k
+  finalizeShake : ∃ k, Placed FinalizeShake.code k
+  shake256      : ∃ k, Placed Shake256.code k
 
-/-- Common precondition for AArch64 `vrf_verify` and valid `vrf_verify_checked`. -/
+/-- Common precondition for valid-length/non-null AArch64 `vrf_verify`. -/
 def VerifyPre [Labels] (stackSize : Nat)
     (pkAddr proofAddr : MachineData → BitVec 64)
     (pkBytes : Vector UInt8 pkSize) (proofBytes : Vector UInt8 proofSize)
@@ -86,30 +84,8 @@ def verifyRegions [Labels] (stackSize : Nat)
 
 /-! ## Per-host conclusions (shared by assembly and linked-ELF statements) -/
 
-/-- Full-memory correctness of AArch64 `vrf_verify` on `Host`. -/
-def VerifyCorrectOn [EthXmss.Model.Arm.Host] : Prop :=
-  ∀ (pkBytes : Vector UInt8 pkSize) (proofBytes : Vector UInt8 proofSize)
-    (initState : MachineData),
-    VerifyPre vrfStackSize (·.regs.X0.toBitVec) (·.regs.X2.toBitVec)
-      pkBytes proofBytes initState →
-    Eventually (step1 EthXmss.Model.Arm.Host.exe)
-      (CallPost initState vrfStackSize
-        (if LeanVrf.verify ⟨pkBytes⟩ initState.regs.X1 ⟨proofBytes⟩ then 1 else 0))
-      ⟨initState, label VrfVerify.entryLabel⟩
-
-/-- Memory-confined correctness of AArch64 `vrf_verify` on `Host`. -/
-def VerifyConfinedOn [EthXmss.Model.Arm.Host] : Prop :=
-  ∀ (pkBytes : Vector UInt8 pkSize) (proofBytes : Vector UInt8 proofSize)
-    (initState : MachineData),
-    VerifyPre vrfStackSize (·.regs.X0.toBitVec) (·.regs.X2.toBitVec)
-      pkBytes proofBytes initState →
-    RunConfined VrfVerify.entryLabel initState
-      (verifyRegions vrfStackSize (·.regs.X0.toBitVec) (·.regs.X2.toBitVec) initState)
-      (fun s => CallPost s vrfStackSize
-        (if LeanVrf.verify ⟨pkBytes⟩ initState.regs.X1 ⟨proofBytes⟩ then 1 else 0))
-
-/-- Invalid pointer/length rejection by AArch64 `vrf_verify_checked`, confined to empty data memory. -/
-def VerifyCheckedInvalidOn [EthXmss.Model.Arm.Host] : Prop :=
+/-- Invalid pointer/length rejection by AArch64 `vrf_verify`, confined to empty data memory. -/
+def VerifyInvalidOn [EthXmss.Model.Arm.Host] : Prop :=
   ∀ (initState : MachineData) (errCode : Nat),
     checkedErrorCode initState.regs.X0.toBitVec initState.regs.X1.toBitVec
       initState.regs.X3.toBitVec initState.regs.X4.toBitVec = some errCode →
@@ -121,10 +97,10 @@ def VerifyCheckedInvalidOn [EthXmss.Model.Arm.Host] : Prop :=
         finalState.data.regs.X0 = UInt64.ofNat errCode ∧
         finalState.data.dmem = confinedState.dmem ∧
         Saved confinedState finalState.data)
-      ⟨confinedState, label VrfVerifyChecked.entryLabel⟩
+      ⟨confinedState, label VrfVerify.entryLabel⟩
 
-/-- Full-memory invalid pointer/length rejection by AArch64 `vrf_verify_checked` on `Host`. -/
-def VerifyCheckedInvalidCorrectOn [EthXmss.Model.Arm.Host] : Prop :=
+/-- Full-memory invalid pointer/length rejection by AArch64 `vrf_verify` on `Host`. -/
+def VerifyInvalidCorrectOn [EthXmss.Model.Arm.Host] : Prop :=
   ∀ (initState : MachineData) (errCode : Nat),
     checkedErrorCode initState.regs.X0.toBitVec initState.regs.X1.toBitVec
       initState.regs.X3.toBitVec initState.regs.X4.toBitVec = some errCode →
@@ -134,57 +110,47 @@ def VerifyCheckedInvalidCorrectOn [EthXmss.Model.Arm.Host] : Prop :=
         finalState.data.regs.X0 = UInt64.ofNat errCode ∧
         SameOutside initState.dmem finalState.data.dmem (fun _ => False) ∧
         Saved initState finalState.data)
-      ⟨initState, label VrfVerifyChecked.entryLabel⟩
+      ⟨initState, label VrfVerify.entryLabel⟩
 
-/-- Memory-confined valid execution of AArch64 `vrf_verify_checked` on `Host`. -/
-def VerifyCheckedValidConfinedOn [EthXmss.Model.Arm.Host] : Prop :=
+/-- Memory-confined valid-argument execution of AArch64 `vrf_verify` on `Host`. -/
+def VerifyValidConfinedOn [EthXmss.Model.Arm.Host] : Prop :=
   ∀ (pkBytes : Vector UInt8 pkSize) (proofBytes : Vector UInt8 proofSize)
     (initState : MachineData),
     checkedErrorCode initState.regs.X0.toBitVec initState.regs.X1.toBitVec
       initState.regs.X3.toBitVec initState.regs.X4.toBitVec = none →
-    VerifyPre checkedStackSize (·.regs.X0.toBitVec) (·.regs.X3.toBitVec)
+    VerifyPre vrfStackSize (·.regs.X0.toBitVec) (·.regs.X3.toBitVec)
       pkBytes proofBytes initState →
-    RunConfined VrfVerifyChecked.entryLabel initState
-      (verifyRegions checkedStackSize (·.regs.X0.toBitVec) (·.regs.X3.toBitVec) initState)
-      (fun s => CallPost s checkedStackSize
+    RunConfined VrfVerify.entryLabel initState
+      (verifyRegions vrfStackSize (·.regs.X0.toBitVec) (·.regs.X3.toBitVec) initState)
+      (fun s => CallPost s vrfStackSize
         (if LeanVrf.verify ⟨pkBytes⟩ initState.regs.X2 ⟨proofBytes⟩ then 0 else 1))
 
-/-- Full-memory valid execution of AArch64 `vrf_verify_checked` on `Host`. -/
-def VerifyCheckedValidCorrectOn [EthXmss.Model.Arm.Host] : Prop :=
+/-- Full-memory valid-argument execution of AArch64 `vrf_verify` on `Host`. -/
+def VerifyValidCorrectOn [EthXmss.Model.Arm.Host] : Prop :=
   ∀ (pkBytes : Vector UInt8 pkSize) (proofBytes : Vector UInt8 proofSize)
     (initState : MachineData),
     checkedErrorCode initState.regs.X0.toBitVec initState.regs.X1.toBitVec
       initState.regs.X3.toBitVec initState.regs.X4.toBitVec = none →
-    VerifyPre checkedStackSize (·.regs.X0.toBitVec) (·.regs.X3.toBitVec)
+    VerifyPre vrfStackSize (·.regs.X0.toBitVec) (·.regs.X3.toBitVec)
       pkBytes proofBytes initState →
     Eventually (step1 EthXmss.Model.Arm.Host.exe)
-      (CallPost initState checkedStackSize
+      (CallPost initState vrfStackSize
         (if LeanVrf.verify ⟨pkBytes⟩ initState.regs.X2 ⟨proofBytes⟩ then 0 else 1))
-      ⟨initState, label VrfVerifyChecked.entryLabel⟩
+      ⟨initState, label VrfVerify.entryLabel⟩
 
 /-! ## Host-polymorphic assembly theorems -/
 
-def VerifyCorrect : Prop :=
-  ∀ [EthXmss.Model.Arm.Host], CorePlaced → VerifyCorrectOn
+def VerifyInvalid : Prop :=
+  ∀ [EthXmss.Model.Arm.Host], (∃ k, Placed VrfVerify.code k) → VerifyInvalidOn
 
-def VerifyConfined : Prop :=
-  ∀ [EthXmss.Model.Arm.Host], CorePlaced → VerifyConfinedOn
+def VerifyInvalidCorrect : Prop :=
+  ∀ [EthXmss.Model.Arm.Host], (∃ k, Placed VrfVerify.code k) → VerifyInvalidCorrectOn
 
-def VerifyCheckedInvalid : Prop :=
-  ∀ [EthXmss.Model.Arm.Host], (∃ k, Placed VrfVerifyChecked.code k) →
-    VerifyCheckedInvalidOn
+def VerifyValidConfined : Prop :=
+  ∀ [EthXmss.Model.Arm.Host], CorePlaced → VerifyValidConfinedOn
 
-def VerifyCheckedInvalidCorrect : Prop :=
-  ∀ [EthXmss.Model.Arm.Host], (∃ k, Placed VrfVerifyChecked.code k) →
-    VerifyCheckedInvalidCorrectOn
-
-def VerifyCheckedValidConfined : Prop :=
-  ∀ [EthXmss.Model.Arm.Host], (∃ k, Placed VrfVerifyChecked.code k) → CorePlaced →
-    VerifyCheckedValidConfinedOn
-
-def VerifyCheckedValidCorrect : Prop :=
-  ∀ [EthXmss.Model.Arm.Host], (∃ k, Placed VrfVerifyChecked.code k) → CorePlaced →
-    VerifyCheckedValidCorrectOn
+def VerifyValidCorrect : Prop :=
+  ∀ [EthXmss.Model.Arm.Host], CorePlaced → VerifyValidCorrectOn
 
 end VrfAsm.Statement.Arm
 

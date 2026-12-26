@@ -6,9 +6,9 @@ import EthVRF.Asm.X64.Memcpy
 import EthVRF.Asm.X64.Memset
 import EthVRF.Asm.X64.KeccakF
 import EthVRF.Asm.X64.Update
+import EthVRF.Asm.X64.FinalizeShake
 import EthVRF.Asm.X64.Shake256
 import EthVRF.Asm.X64.VrfVerify
-import EthVRF.Asm.X64.VrfVerifyChecked
 import EthVRF.Asm.X64.Rodata
 
 /-!
@@ -37,8 +37,8 @@ def printWithSections (ds : Program) (opens : String → Option String) : Except
 def allCode : Program :=
   List.flatten [
     Memcmp.code, Memcpy.code, Memset.code,
-    VrfVerify.code, VrfVerifyChecked.code,
-    Shake256.code, Update.code, KeccakF.code
+    VrfVerify.code,
+    Shake256.code, Update.code, FinalizeShake.code, KeccakF.code
   ]
 
 def asmFile : Except String String := do

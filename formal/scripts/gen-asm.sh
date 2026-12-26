@@ -193,8 +193,8 @@ emit_and_check() {
     vrf)
       entry="$formal/verified_asm/vrf_entry.rs"
       crate_name="vrf_verify_asm"
-      expected_syms=(vrf_verify vrf_verify_checked memcpy memset memcmp keccak_f update finalize_shake shake256)
-      expected_globl=(vrf_verify vrf_verify_checked memcpy memset memcmp)
+      expected_syms=(vrf_verify memcpy memset memcmp keccak_f update finalize_shake shake256)
+      expected_globl=(vrf_verify memcpy memset memcmp)
       ;;
   esac
 
@@ -377,14 +377,12 @@ fn main() {
 }
 EOF
 
-run_asm_kat "4b" vrf "$root/tests/lean_vrf" vrf_verify vrf_verify_checked <<'EOF'
+run_asm_kat "4b" vrf "$root/tests/lean_vrf" vrf_verify <<'EOF'
 use std::ptr;
 
 unsafe extern "C" {
     #[link_name = "__asm_test_vrf_verify"]
-    fn vrf_verify(pk: *const u8, slot: u64, proof: *const u8) -> u64;
-    #[link_name = "__asm_test_vrf_verify_checked"]
-    fn vrf_verify_checked(pk: *const u8, pk_len: usize, slot: u64, proof: *const u8, proof_len: usize) -> i32;
+    fn vrf_verify(pk: *const u8, pk_len: usize, slot: u64, proof: *const u8, proof_len: usize) -> i32;
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -397,14 +395,14 @@ fn main() {
     let (mut n_valid, mut sample_pk, mut sample_proof) = (0, Vec::new(), Vec::new());
     for line in valid_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let p: Vec<&str> = line.split_whitespace().collect();
-        let (name, slot, pk, proof) = (p[0], p[4].parse().unwrap(), unhex(p[5]), unhex(p[6]));
-        assert_eq!((pk.len(), proof.len()), (40, 1320));
+        let (name, slot) = (p[0], p[4].parse().unwrap());
+        let pk: [u8; 40] = unhex(p[5]).try_into().expect("40-byte pk");
+        let proof: [u8; 1320] = unhex(p[6]).try_into().expect("1320-byte proof");
         if sample_pk.is_empty() {
-            sample_pk = pk.clone();
-            sample_proof = proof.clone();
+            sample_pk = pk.to_vec();
+            sample_proof = proof.to_vec();
         }
-        assert_eq!(unsafe { vrf_verify(pk.as_ptr(), slot, proof.as_ptr()) }, 1, "{name}");
-        assert_eq!(unsafe { vrf_verify_checked(pk.as_ptr(), 40, slot, proof.as_ptr(), 1320) }, 0, "{name}");
+        assert_eq!(unsafe { vrf_verify(pk.as_ptr(), pk.len(), slot, proof.as_ptr(), proof.len()) }, 0, "{name}");
         n_valid += 1;
     }
 
@@ -412,20 +410,20 @@ fn main() {
     let mut n_invalid = 0;
     for line in reject_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let p: Vec<&str> = line.split_whitespace().collect();
-        let (name, pk, slot, proof) = (p[0], unhex(p[1]), p[2].parse().unwrap(), unhex(p[3]));
-        assert_eq!((pk.len(), proof.len()), (40, 1320));
-        assert_eq!(unsafe { vrf_verify(pk.as_ptr(), slot, proof.as_ptr()) }, 0, "{name}");
-        assert_eq!(unsafe { vrf_verify_checked(pk.as_ptr(), 40, slot, proof.as_ptr(), 1320) }, 1, "{name}");
+        let (name, slot) = (p[0], p[2].parse().unwrap());
+        let pk: [u8; 40] = unhex(p[1]).try_into().expect("40-byte pk");
+        let proof: [u8; 1320] = unhex(p[3]).try_into().expect("1320-byte proof");
+        assert_eq!(unsafe { vrf_verify(pk.as_ptr(), pk.len(), slot, proof.as_ptr(), proof.len()) }, 1, "{name}");
         n_invalid += 1;
     }
 
     let null = ptr::null();
-    assert_eq!(unsafe { vrf_verify_checked(null, 0, 0, sample_proof.as_ptr(), 1320) }, 3);
-    assert_eq!(unsafe { vrf_verify_checked(null, 40, 0, sample_proof.as_ptr(), 1320) }, 2);
-    assert_eq!(unsafe { vrf_verify_checked(sample_pk.as_ptr(), 39, 0, sample_proof.as_ptr(), 1320) }, 3);
-    assert_eq!(unsafe { vrf_verify_checked(sample_pk.as_ptr(), 40, 0, null, 0) }, 5);
-    assert_eq!(unsafe { vrf_verify_checked(sample_pk.as_ptr(), 40, 0, null, 1320) }, 4);
-    assert_eq!(unsafe { vrf_verify_checked(sample_pk.as_ptr(), 40, 0, sample_proof.as_ptr(), 1319) }, 5);
+    assert_eq!(unsafe { vrf_verify(null, 0, 0, sample_proof.as_ptr(), 1320) }, 3);
+    assert_eq!(unsafe { vrf_verify(null, 40, 0, sample_proof.as_ptr(), 1320) }, 2);
+    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 39, 0, sample_proof.as_ptr(), 1320) }, 3);
+    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 40, 0, null, 0) }, 5);
+    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 40, 0, null, 1320) }, 4);
+    assert_eq!(unsafe { vrf_verify(sample_pk.as_ptr(), 40, 0, sample_proof.as_ptr(), 1319) }, 5);
 
     println!("assembled {}-arch VRF machine code passed {n_valid} valid + {n_invalid} invalid KATs + 6 C-ABI checks", std::env::consts::ARCH);
 }

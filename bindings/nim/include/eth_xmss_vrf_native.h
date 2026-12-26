@@ -108,8 +108,8 @@ void exv_vrf_secret_key_destroy(exv_vrf_secret_key *key);
  * the call returns (no other thread writes it), does not wrap around the end of the address space,
  * and does not overlap the stack that the call uses below the caller's stack pointer.
  *
- * There the proved entry uses checkedStackSize bytes of stack below its entry stack pointer:
- * 2576 on x86-64 and 2160 on AArch64.
+ * There the proved entry uses vrfStackSize bytes of stack below its entry stack pointer:
+ * 912 on x86-64 and 816 on AArch64.
  */
 int32_t exv_vrf_verify(const uint8_t *public_key, size_t public_key_len, uint64_t slot, const uint8_t *proof, size_t proof_len);
 
