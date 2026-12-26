@@ -1,4 +1,4 @@
-# `@ethereum/eth-xmss-vrf`
+# `@kevaundray/eth-xmss-vrf`
 
 Node.js bindings for Ethereum post-quantum leanXMSS signatures and leanVRF. On Linux (`x86_64`
 and `aarch64`), both leanXMSS and leanVRF verification run the formally verified `xmss_verify` and
@@ -23,7 +23,7 @@ import {
   XmssSecretKey,
   vrfVerify,
   xmssVerify,
-} from '@ethereum/eth-xmss-vrf'
+} from '@kevaundray/eth-xmss-vrf'
 
 const xmssKey = await XmssSecretKey.fromSeed(new Uint8Array(SEED_LEN).fill(1), 4)
 const message = new Uint8Array(XMSS_MESSAGE_LEN).fill(0x42)
