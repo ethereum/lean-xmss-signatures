@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     `java-library`
 }
@@ -28,10 +30,18 @@ val nativeLibraryName = when {
     osName.startsWith("Windows") -> "eth_xmss_vrf_native.dll"
     else -> "libeth_xmss_vrf_native.so"
 }
-val nativeLibrary = rootProject.projectDir.resolve("../target/release/$nativeLibraryName")
+val cargoTargetDir = System.getenv("CARGO_TARGET_DIR")
+    ?.takeIf { it.isNotBlank() }
+    ?.let { raw ->
+        val dir = File(raw)
+        if (dir.isAbsolute) dir else rootProject.projectDir.parentFile.resolve(raw)
+    }
+    ?: rootProject.projectDir.resolve("../target")
+val nativeLibrary = cargoTargetDir.resolve("release/$nativeLibraryName")
 
 val buildNative by tasks.registering(Exec::class) {
     workingDir(rootProject.projectDir.parentFile)
+    environment("CARGO_TARGET_DIR", cargoTargetDir.absolutePath)
     commandLine("cargo", "build", "-p", "eth-xmss-vrf-native", "--release")
 }
 
@@ -50,7 +60,11 @@ val hostPlatform = when {
         "aarch64" -> "linux-aarch64"
         else -> null
     }
-    osName.startsWith("Mac OS X") -> "macos-universal"
+    osName.startsWith("Mac OS X") -> when (hostArch) {
+        "amd64", "x86_64" -> "macos-x86_64"
+        "aarch64", "arm64" -> "macos-aarch64"
+        else -> null
+    }
     osName.startsWith("Windows") && hostArch in setOf("amd64", "x86_64") -> "windows-x86_64"
     else -> null
 }

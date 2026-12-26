@@ -34,4 +34,18 @@ include = [{ path = "eth_xmss_vrf.pyi", format = "sdist" }]
 profile = "release"
 
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "Cargo.toml" },
+  { file = "build.rs" },
+  { file = "src/**/*.rs" },
+  { file = "../Cargo.toml" },
+  { file = "../Cargo.lock" },
+  { file = "../proved/Cargo.toml" },
+  { file = "../proved/build.rs" },
+  { file = "../proved/src/**/*.rs" },
+  { file = "../../Cargo.toml" },
+  { file = "../../src/**/*.rs" },
+  { file = "../../formal/verified_asm/SHA256SUMS" },
+  { file = "../../formal/verified_asm/*.s" },
+]

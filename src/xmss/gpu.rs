@@ -5,9 +5,10 @@
 
 use std::sync::mpsc;
 
+use zeroize::Zeroizing;
+
 use super::{Digest, N, PublicParam, Seed};
 use crate::Error;
-use crate::keccak::wipe;
 
 /// Maximum level-10 subtrees dispatched in one GPU submission (`16,384 * 1,024 = 2^24` leaves).
 /// Kept well below the 65,535 workgroup limit and short enough to avoid GPU watchdog timeouts.
@@ -15,6 +16,21 @@ const MAX_BATCH_NODES: u32 = 16_384;
 
 /// Size in bytes of the `Params` uniform buffer (16 x `u32`).
 const PARAMS_BYTES: usize = 16 * 4;
+
+/// Best-effort wipe of the GPU `Params` uniform buffer on every exit path.
+struct GpuBufWipe<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    buf: &'a wgpu::Buffer,
+}
+
+impl Drop for GpuBufWipe<'_> {
+    fn drop(&mut self) {
+        self.queue.write_buffer(self.buf, 0, &[0u8; PARAMS_BYTES]);
+        self.queue.submit(std::iter::empty());
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
 
 /// Reusable `wgpu` compute context for leanXMSS key generation.
 pub struct GpuKeygen {
@@ -169,18 +185,23 @@ impl GpuKeygen {
             ],
         });
 
-        let mut cached = Vec::with_capacity(count);
-        let mut params_bytes = [0u8; PARAMS_BYTES];
+        let _wipe = GpuBufWipe {
+            device: &self.device,
+            queue: &self.queue,
+            buf: &params_buf,
+        };
+        let mut params_bytes = Zeroizing::new([0u8; PARAMS_BYTES]);
         params_bytes[0..20].copy_from_slice(pp);
         params_bytes[32..64].copy_from_slice(seed);
 
+        let mut cached = Vec::with_capacity(count);
         let mut base = 0usize;
         while base < count {
             let batch = (count - base).min(batch_cap);
             let batch_u32 = batch as u32;
             params_bytes[20..24].copy_from_slice(&(base as u32).to_le_bytes());
             params_bytes[24..28].copy_from_slice(&batch_u32.to_le_bytes());
-            self.queue.write_buffer(&params_buf, 0, &params_bytes);
+            self.queue.write_buffer(&params_buf, 0, &*params_bytes);
 
             let copy_bytes = (batch * N) as u64;
             let mut encoder = self
@@ -223,12 +244,6 @@ impl GpuKeygen {
             readback_buf.unmap();
             base += batch;
         }
-
-        // Best-effort wipe of seed bytes on both CPU stack and GPU uniform buffer.
-        wipe(&mut params_bytes);
-        self.queue.write_buffer(&params_buf, 0, &params_bytes);
-        self.queue.submit(std::iter::empty());
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
         Ok(cached)
     }

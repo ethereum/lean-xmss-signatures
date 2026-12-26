@@ -349,11 +349,17 @@ fn main(
 
     var stride: u32 = 128u;
     for (var level: u32 = 3u; level <= 10u; level = level + 1u) {
+        var parent: array<u32, 5>;
         if (tid < stride) {
             let left = shared_nodes[tid * 2u];
             let right = shared_nodes[tid * 2u + 1u];
             let idx = (node10_idx << (10u - level)) + tid;
-            shared_nodes[tid] = tree_node(level, idx, left, right);
+            parent = tree_node(level, idx, left, right);
+        }
+        // Separate all reads from `shared_nodes[2*tid..2*tid+1]` from writes to `shared_nodes[tid]`.
+        workgroupBarrier();
+        if (tid < stride) {
+            shared_nodes[tid] = parent;
         }
         workgroupBarrier();
         stride = stride >> 1u;

@@ -32,14 +32,16 @@ fn unhex(hex: &str) -> Vec<u8> {
 
 #[test]
 fn linux_uses_proved_vrf_assembly() {
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
     const {
         assert!(
-            proved::USING_PROVED_ASM,
-            "Linux x86_64/aarch64 bindings must execute the proved leanVRF assembly"
+            proved::USING_PROVED_ASM
+                == cfg!(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64"),
+                    target_endian = "little",
+                    target_pointer_width = "64"
+                )),
+            "USING_PROVED_ASM must be true iff target is little-endian 64-bit Linux x86_64/aarch64"
         );
     }
 }

@@ -96,6 +96,8 @@ pub const XmssSecretKey = struct {
         return .{ .first = first, .last = last };
     }
 
+    /// Signs `message` at `leaf_index`. State tracking is caller-managed: NEVER sign two different
+    /// messages at the same `leaf_index` (caches do not store signing history).
     pub fn sign(self: *const XmssSecretKey, message: XmssMessage, leaf_index: u32) Error!XmssSignature {
         var output: c.exv_buffer = .{ .data = null, .len = 0 };
         try checkStatus(c.exv_xmss_secret_key_sign(self.handle, &message, message.len, leaf_index, &output));
